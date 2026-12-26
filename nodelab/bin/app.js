@@ -18,18 +18,22 @@ const crypto = require('crypto');
 const HERE = __dirname;
 const HOME = process.env.SIBOOTX_HOME || path.join(HERE, '.sibootx');
 const BESIDE = path.join(HERE, 'sibootx.js');
-const BASES = ['https://raw.githubusercontent.com/iamgasgass/sibootX/main',
-  'https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@main', 'https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@main'];
+const REPO = 'kingfisher5656/sibootX';
+const BASES = [`https://raw.githubusercontent.com/${REPO}/main`,
+  `https://cdn.jsdelivr.net/gh/${REPO}@main`, `https://fastly.jsdelivr.net/gh/${REPO}@main`];
 
-/** The version a build names on its first line, or null. */
+/** The version a build names on its first line, or null (ignoring builds from another repository). */
 function versionOf(file) {
   try {
     const fd = fs.openSync(file, 'r');
-    const head = Buffer.alloc(200);
-    const n = fs.readSync(fd, head, 0, 200, 0);
+    const head = Buffer.alloc(256);
+    const n = fs.readSync(fd, head, 0, 256, 0);
     fs.closeSync(fd);
-    const m = /^\/\/ siboot X (\S+) for Node\.js Lab/.exec(head.toString('utf8', 0, n));
-    return m ? m[1] : null;
+    const text = head.toString('utf8', 0, n);
+    const m = /^\/\/ siboot X (\S+) for Node\.js Lab/.exec(text);
+    if (!m) return null;
+    const repo = /^\/\/ One file, built by nodelab\/build\.js from ([^\s(]+)/m.exec(text);
+    return repo && repo[1] !== REPO ? null : m[1];
   } catch (e) { return null; }
 }
 

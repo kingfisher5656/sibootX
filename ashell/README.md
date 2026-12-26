@@ -52,7 +52,7 @@ Mi](https://apps.apple.com/app/id6744321968), [Clash Meta](https://apps.apple.co
 Then paste this line into a-Shell and press Return:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ashell/install.sh | sh
 ```
 
 It installs siboot X and opens it; later, type `sibootx`. The first time, the
@@ -319,9 +319,11 @@ set up in the same place: its Tools › Pairing.
 
 What [SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller) changed, where siboot X has the same thing:
 
-- **Sign-in gets past error -29004** (“possible environment mismatch”). Since December 2026 Apple refuses about half
-  of all new anisette identities, whatever the Apple ID and the password. siboot X makes another one and tries
-  again, up to six times on each of two servers, and says in plain words when none was taken.
+- **Sign-in gets past errors -20970 and -29004.** Since 25 December 2026 Apple answers a password exchange
+  that doesn't name the app with error -20970 without looking up the account; siboot X now names the app
+  (`X-Apple-Client-App-Name`) on `init` and `complete`, and a -20970 that still comes says the password wasn't
+  checked. For error -29004 (“possible environment mismatch”), siboot X makes another anisette identity and
+  tries again, up to 20 times on each of two servers (up from six), and says in plain words when none was taken.
 - **Anisette servers in a new order.** Auto starts with iLoader's servers, then SideStore's and StikStore's, then
   jkcoxson's, which run a newer macOS library now and no longer share their identities with the others, then lillq's
   pool (offline since December) and the Windows one. A server that failed goes after the others of its library for
@@ -921,7 +923,7 @@ Pushing main publishes it: `install.sh` and `bin/sibootx.zip` are read from it
 (`BRANCH`), by the install line and by `sibootx update`. raw.githubusercontent.com
 caches each file for about 5 minutes and jsDelivr for 12 hours, so after a
 push, purge both on jsDelivr
-(`https://purge.jsdelivr.net/gh/iamgasgass/sibootX@main/ashell/install.sh` and
+(`https://purge.jsdelivr.net/gh/kingfisher5656/sibootX@main/ashell/install.sh` and
 `…/ashell/bin/sibootx.zip`). A copy that doesn't match install.sh's SHA-256 is
 passed over for the next host.
 

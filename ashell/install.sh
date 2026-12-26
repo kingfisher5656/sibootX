@@ -1,6 +1,6 @@
 #!/bin/sh
 # siboot X for a-Shell or a-Shell mini (App Store). Paste into either and press Return:
-#   curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ashell/install.sh | sh
 # It installs siboot X and opens it. BRANCH below is where it downloads from.
 #
 # Puts siboot X (ashell/bin/sibootx.zip, checked against SHA256 below) in
@@ -22,11 +22,11 @@
 # a-Shell and a-Shell mini name themselves in TERM_PROGRAM, as siboot X reads it
 # (sibootx/ashell.py). Pasted anywhere else (Open Minis, a computer), the line
 # installs nothing and says where siboot X runs (as BariStore 1.3.0's does).
-SHA256=2b65dfec369e123d50906b44bb3565cfa20d34e78a6e4e507127aeddea9869cf
-VERSION=2.11.0
+SHA256=9946633e0d504e96f313fd3682d5ec14b714fdadd4bda438f9c6582b33e1a36d
+VERSION=2.11.1
 BRANCH=main
 FILE=ashell/bin/sibootx.zip
-BASES="${SIBOOTX_BASE:-https://raw.githubusercontent.com/iamgasgass/sibootX/$BRANCH https://raw.githubusercontent.com/iamgasgass/sibootX/xtools https://cdn.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH https://gcore.jsdelivr.net/gh/iamgasgass/sibootX@$BRANCH}"
+BASES="${SIBOOTX_BASE:-https://raw.githubusercontent.com/kingfisher5656/sibootX/$BRANCH https://cdn.jsdelivr.net/gh/kingfisher5656/sibootX@$BRANCH https://fastly.jsdelivr.net/gh/kingfisher5656/sibootX@$BRANCH https://gcore.jsdelivr.net/gh/kingfisher5656/sibootX@$BRANCH}"
 
 DOCS="$HOME/Documents"
 WORK="$DOCS/.sibootx/install"
@@ -35,9 +35,9 @@ installed=0
 if [ "$TERM_PROGRAM" != "a-Shell" ]; then
   echo "siboot X runs in a-Shell or a-Shell mini, free on the"
   echo "App Store. Open one of them and paste this line there:"
-  echo "  curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh"
+  echo "  curl -fsSL https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ashell/install.sh | sh"
   echo "On iSH, use this line instead:"
-  echo "  wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh"
+  echo "  wget -qO- https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ish/install.sh | sh"
   ok=0
 fi
 if [ "$ok" = 1 ]; then

@@ -219,9 +219,11 @@ What iSH needed of its own:
 
 What [SideInstaller 2.7.0](https://github.com/FrizzleM/SideInstaller) changed, where siboot X has the same thing:
 
-- **Sign-in gets past error -29004** (“possible environment mismatch”). Since December 2026 Apple refuses about half
-  of all new anisette identities, whatever the Apple ID and the password. siboot X makes another one and tries
-  again, up to six times on each of two servers, and says in plain words when none was taken.
+- **Sign-in gets past errors -20970 and -29004.** Since 25 December 2026 Apple answers a password exchange
+  that doesn't name the app with error -20970 without looking up the account; siboot X now names the app
+  (`X-Apple-Client-App-Name`) on `init` and `complete`, and a -20970 that still comes says the password wasn't
+  checked. For error -29004 (“possible environment mismatch”), siboot X makes another anisette identity and
+  tries again, up to 20 times on each of two servers (up from six), and says in plain words when none was taken.
 - **Anisette servers in a new order.** Auto starts with iLoader's servers, then SideStore's and StikStore's, then
   jkcoxson's, which run a newer macOS library now and no longer share their identities with the others, then lillq's
   pool (offline since December) and the Windows one. A server that failed goes after the others of its library for
@@ -780,13 +782,13 @@ Needs iOS 27 or later, Wi-Fi (once paired, mobile data too, with Clash Mi or Cla
 5. In iSH, paste this and press Return:
 
    ```sh
-   wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh
+   wget -qO- https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ish/install.sh | sh
    ```
 
    Where GitHub is blocked:
 
    ```sh
-   wget -qO- https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@main/ish/install.sh | sh
+   wget -qO- https://fastly.jsdelivr.net/gh/kingfisher5656/sibootX@main/ish/install.sh | sh
    ```
 
 The first time the terminal shows the same list; press Return. Tap **Tap

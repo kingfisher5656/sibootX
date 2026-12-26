@@ -1,12 +1,12 @@
 #!/bin/sh
 # Installs siboot X into iSH (App Store) and runs it. In iSH:
 #
-#   wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh
+#   wget -qO- https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ish/install.sh | sh
 #
 # Where raw.githubusercontent.com is blocked (mainland China, Iran), the same
 # script through jsDelivr:
 #
-#   wget -qO- https://fastly.jsdelivr.net/gh/iamgasgass/sibootX@main/ish/install.sh | sh
+#   wget -qO- https://fastly.jsdelivr.net/gh/kingfisher5656/sibootX@main/ish/install.sh | sh
 #
 # Puts siboot X in ~/.sibootx/bin/sibootx-i586 and the `sibootx` command in
 # /usr/local/bin, and runs it. Run it again, or `sibootx update`, to update.
@@ -17,20 +17,19 @@ set -eu
 # a new build is tried out), then the same file through jsDelivr's
 # CDNs. Whichever answers, the copy has to match SHA256, so a mirror can't
 # change what runs. SIBOOTX_BASE replaces the list (one URL, or several).
-REPO=iamgasgass/sibootX
+REPO=kingfisher5656/sibootX
 BRANCH=main
 # The version bin/sibootx-i586 is (My Apps › Updates compares its own with it).
-VERSION=1.10.0
+VERSION=1.10.1
 SOURCES="https://raw.githubusercontent.com/$REPO/$BRANCH/ish
-https://raw.githubusercontent.com/$REPO/xtools/ish
 https://fastly.jsdelivr.net/gh/$REPO@$BRANCH/ish
 https://gcore.jsdelivr.net/gh/$REPO@$BRANCH/ish
 https://cdn.jsdelivr.net/gh/$REPO@$BRANCH/ish"
 SOURCES="${SIBOOTX_BASE:-$SOURCES}"
 # Of bin/sibootx-i586, updated with it: a download that doesn't match (an
 # error page, a cut-off transfer, a stale mirror) is never run.
-SHA256=83da364a405dd9bc454ba726e09bc3bc079868266a666b142272f6568d405617
-SIZE=8015452
+SHA256=a623eeee29482d6f46ae3397899ce74910ea635558a8dfef409e26d5e82bed7c
+SIZE=8120052
 
 DIR="$HOME/.sibootx/bin"
 BIN="$DIR/sibootx-i586"
@@ -50,9 +49,9 @@ case "$(uname -m)" in
     # installed, and the line says where siboot X runs, as a-Shell's does.
     echo "siboot X for iSH runs in iSH (free, App Store), on an iPhone; this is $(uname -m)."
     echo "Open iSH and paste this line there:"
-    echo "  wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh"
+    echo "  wget -qO- https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ish/install.sh | sh"
     echo "In a-Shell or a-Shell mini, use this one instead:"
-    echo "  curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh"
+    echo "  curl -fsSL https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ashell/install.sh | sh"
     exit 1
     ;;
 esac

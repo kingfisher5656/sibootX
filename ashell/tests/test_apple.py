@@ -57,7 +57,7 @@ class Apple:
     def __init__(self, password, status=None, protocol="s2k", key_on_hash=False, numbers=(), no_devices=False):
         self.password, self.status, self.protocol, self.key_on_hash = password, status or {}, protocol, key_on_hash
         self.numbers, self.no_devices = list(numbers), no_devices
-        self.calls, self.code, self.refuse_send = [], "123456", None
+        self.calls, self.apps, self.code, self.refuse_send = [], [], "123456", None
         self.http = self
 
     # GrandSlam (gsa.GrandSlam's interface)
@@ -70,9 +70,13 @@ class Apple:
     def base_headers(self, as_json):
         return {}
 
-    def plist_post(self, url, body):
+    def plist_post(self, url, body, extra=None):
         r = body["Request"]
+        app = (extra or {}).get("X-Apple-Client-App-Name")
+        self.apps.append((r["o"], app))
         if r["o"] == "init":
+            if not app:
+                return {"Status": {"ec": -20970, "hsc": 200, "em": "Your account information was entered incorrectly."}}
             self.email = r["u"]
             self.salt, iterations = os.urandom(16), 1000
             digest = hashlib.sha256(self.password.encode()).digest()
@@ -141,6 +145,33 @@ class SignIn(unittest.TestCase):
     def test_wrong_password(self):
         with self.assertRaises(gsa.WrongPassword):
             self.login(Apple("right"), "wrong")
+
+    def test_password_exchange_names_app_and_missing_app_gives_20970_message(self):
+        apple = Apple("right")
+        self.login(apple)
+        self.assertEqual(apple.apps, [("init", gsa.APP_NAME), ("complete", gsa.APP_NAME)])
+        # app_token does not send X-Apple-Client-App-Name.
+        tok = []
+        class TokenGs:
+            def url(self, key):
+                return "https://gsa.example/" + key
+            def headers(self):
+                return Headers()
+            def plist_post(self, url, body, extra=None):
+                tok.append((body["Request"]["o"], (extra or {}).get("X-Apple-Client-App-Name")))
+                return {"Status": {"ec": -20101, "em": "stop"}}
+        with self.assertRaises(gsa.WrongPassword):
+            gsa.app_token(TokenGs(), gsa.Account(adsid="1", idms_token="t", session_key=b"k" * 32, c=b"c"))
+        self.assertEqual(tok, [("apptokens", None)])
+        old = gsa.APP_NAME
+        gsa.APP_NAME = ""
+        try:
+            with self.assertRaises(gsa.WrongPassword) as caught:
+                self.login(Apple("right"))
+        finally:
+            gsa.APP_NAME = old
+        self.assertIn("before checking your password (-20970", str(caught.exception))
+        self.assertNotIn("rejected the email or password", str(caught.exception))
 
     def test_what_comes_next(self):
         self.assertEqual(self.login(Apple("right", {"au": "trustedDeviceSecondaryAuth"}))[::2],

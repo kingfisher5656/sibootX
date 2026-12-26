@@ -7,7 +7,7 @@
 **iLoader X from a terminal. Sideload straight from your iPhone. No PC, no certificate.**
 
 [![Install](https://img.shields.io/badge/Install-siboot%20X-AC1A32?style=for-the-badge)](#how-to-use-it)
-[![Version](https://img.shields.io/badge/a--Shell-2.11.0-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
+[![Version](https://img.shields.io/badge/a--Shell-2.11.1-AC1A32?style=for-the-badge)](ashell#whats-been-tested)
 [![Platform](https://img.shields.io/badge/platform-iOS%2027%2B-lightgrey?style=for-the-badge&logo=apple)](#requirements)
 [![Runs in](https://img.shields.io/badge/runs%20in-a--Shell-orange?style=for-the-badge)](https://apps.apple.com/app/id1473805438)
 [![Runs in](https://img.shields.io/badge/runs%20in-iSH-orange?style=for-the-badge)](https://apps.apple.com/app/id1436902243)
@@ -17,22 +17,23 @@
 
 ---
 
-**siboot X** ([iamgasgass/sibootX](https://github.com/iamgasgass/sibootX)) is a fork of
-[siboot by FrizzleM](https://github.com/FrizzleM/siboot) that installs **[iLoader X](https://github.com/iamgasgass/iLoaderX)**. It is not the
-official siboot and is not affiliated with FrizzleM.
+**siboot X** ([kingfisher5656/sibootX](https://github.com/kingfisher5656/sibootX)) is a fork of
+[iamgasgass/sibootX](https://github.com/iamgasgass/sibootX) (originally forked from
+[siboot by FrizzleM](https://github.com/FrizzleM/siboot)) with upstream siboot's Apple `-20970`
+sign-in fix applied. It installs **[iLoader X](https://github.com/iamgasgass/iLoaderX)** and is not
+affiliated with FrizzleM.
 
 > [!CAUTION]
-> **Only run siboot X from its official source.**
+> **Verify the source before running siboot X.**
 >
 > siboot X asks for your Apple Account email and password. Anyone can fork this code, add a line that
 > uploads them to their own server, and pass it around under the same name with a different address in
 > its install line.
 >
-> - **Repository:** https://github.com/iamgasgass/sibootX
+> - **This fork:** https://github.com/kingfisher5656/sibootX
 > - **Install lines:** the ones [below](#how-to-use-it), which download from
->   `raw.githubusercontent.com/iamgasgass/sibootX` (or jsDelivr's copy of it, `@iamgasgass/sibootX`)
->
-> If the address in a line isn't `iamgasgass/sibootX`, it isn't siboot X.
+>   `raw.githubusercontent.com/kingfisher5656/sibootX` (or jsDelivr's copy of it, `@kingfisher5656/sibootX`)
+> - **Upstream siboot X:** https://github.com/iamgasgass/sibootX
 
 ---
 
@@ -104,7 +105,7 @@ Pairing and installing are confirmed on an iPhone in a-Shell (siboot X 2.6.1, De
    [a-Shell mini](https://apps.apple.com/app/id1543537943), much smaller) and press Return:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/iamgasgass/sibootX/main/ashell/install.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ashell/install.sh | sh
    ```
 
    It installs siboot X and opens its page in a-Shell's browser. Tap **Allow** when a-Shell asks for
@@ -135,7 +136,7 @@ Pairing and installing are confirmed on an iPhone in iSH (siboot X 1.1.1, Decemb
 4. **Run siboot X.** Paste this into iSH and press Return:
 
    ```sh
-   wget -qO- https://raw.githubusercontent.com/iamgasgass/sibootX/main/ish/install.sh | sh
+   wget -qO- https://raw.githubusercontent.com/kingfisher5656/sibootX/main/ish/install.sh | sh
    ```
 
    Press Return at the checklist, tap **Allow** when iSH asks for the local network, then tap **Tap
@@ -166,7 +167,7 @@ keeps Node.js Lab running meanwhile. Later, run `app.js` again; About › **Chec
 newest build. It's the a-Shell version written again in JavaScript, with the same page and tools.
 Details: [nodelab/README.md](nodelab#readme).
 
-The iSH version (1.10.0), the a-Shell version (2.11.0) and the Node.js Lab version (2.11.0) all have BariStore 1.3.3's extras: themes (OLED black included), your own
+The iSH version (1.10.1), the a-Shell version (2.11.1) and the Node.js Lab version (2.11.1) all have BariStore 1.3.3's extras: themes (OLED black included), your own
 anisette servers, install options (extensions, Increased Memory Limit, your own icon, App ID,
 LiveContainer copies), an app's own options and Sign again, updates from sources, Install to
 LiveContainer, a certificate imported from Files, enterprise certificates instead of the Apple ID,
@@ -222,7 +223,12 @@ a restart too. And they have BariStore's and SideInstaller's latest fixes for in
 ([in a-Shell](ashell/README.md#whats-new-in-2102), [in iSH](ish/README.md#whats-new-in-192),
 [in Node.js Lab](nodelab/README.md#several-certificates-and-steadier-mobile-data-mode-2102-nodelab1)).
 
-New in the a-Shell version 2.11.0, the Node.js Lab version 2.11.0 and the iSH version 1.10.0:
+New in the a-Shell version 2.11.1, the Node.js Lab version 2.11.1 and the iSH version 1.10.1:
+sign-in gets past Apple's error -20970 (sending `X-Apple-Client-App-Name` during the password exchange,
+ported from [FrizzleM/siboot](https://github.com/FrizzleM/siboot)) and tries up to 20 anisette identities
+per server against error -29004.
+
+In 2.11.0 (iSH 1.10.0):
 **[Direct Connection](#direct-connection-no-vpn)**, which needs no VPN, and SideInstaller 2.7.0's changes: sign-in
 past Apple's error -29004 (“possible environment mismatch”), your own colors, a pause to switch VPNs, an install that
 waits for a lost connection, and five tries at the pairing code
@@ -413,9 +419,9 @@ and keep and run nothing that doesn't match.
 
 | Path | What's in it |
 | :-- | :-- |
-| `ish/` | siboot X 1.10.0 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
-| `ashell/` | siboot X 2.11.0 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
-| `nodelab/` | siboot X 2.11.0 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
+| `ish/` | siboot X 1.10.1 for iSH: the Rust source in `rootshell/` built as a 32-bit x86 Linux program (`bin/sibootx-i586`), and its `install.sh` |
+| `ashell/` | siboot X 2.11.1 for a-Shell and a-Shell mini (recommended): a Python package (`sibootx/`), built into `bin/sibootx.zip` by `build.py`, its page, tests and `install.sh` |
+| `nodelab/` | siboot X 2.11.1 for Node.js Lab: the a-Shell version written again in JavaScript (`src/`), built into one file, `bin/sibootx.js` (its SHA-256 in `bin/latest.json`), by `build.js`, its page, tests, and `bin/app.js`, the file kept in Node.js Lab that downloads and starts it |
 | `rootshell/` | siboot X's Rust source (the iSH build's too); for rootshell a WebAssembly program (`bin/sibootx.wasm`), discontinued there |
 | `minis/` | siboot X 0.23.0 for Open Minis (discontinued): its own Rust program on SideInstaller's vendored idevice and isideload, built for aarch64 Linux (`bin/sibootx-aarch64`), and its `install.sh` |
 

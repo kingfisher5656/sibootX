@@ -46,18 +46,18 @@ test('-29004: another identity is made on the same server', async t => {
   assert.strictEqual(m.identities.filter(x => x === 'forgot').length, 3);
 });
 
-test('-29004: six on each of two servers, and no more', async t => {
+test('-29004: twenty on each of two servers, and no more', async t => {
   const m = mismatch(t, 99);
   await assert.rejects(m.login(), e => e instanceof gsa.IdentityMismatch && /It isn't about your Apple ID/.test(e.message)
     && !/Choose Auto/.test(e.message));
   assert.deepStrictEqual(m.identities.filter(x => x !== 'forgot'),
-    [...Array(6).fill(anisette.SERVERS[0]), ...Array(6).fill(anisette.SERVERS[1])]);
+    [...Array(gsa.MAX_IDENTITIES).fill(anisette.SERVERS[0]), ...Array(gsa.MAX_IDENTITIES).fill(anisette.SERVERS[1])]);
 });
 
 test('-29004 with a server picked points to Auto', async t => {
   const m = mismatch(t, 99, 'https://ani2.iloader.app');
   await assert.rejects(m.login(), /Choose Auto/);
-  assert.strictEqual(m.identities.filter(x => x !== 'forgot').length, 6);
+  assert.strictEqual(m.identities.filter(x => x !== 'forgot').length, gsa.MAX_IDENTITIES);
 });
 
 test('Apple out of reach says why after two servers', async t => {

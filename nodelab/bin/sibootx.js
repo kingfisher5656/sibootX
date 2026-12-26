@@ -1,5 +1,5 @@
-// siboot X 2.11.0-nodelab.1 for Node.js Lab
-// One file, built by nodelab/build.js from iamgasgass/sibootX (main): edit the sources, not this.
+// siboot X 2.11.1-nodelab.1 for Node.js Lab
+// One file, built by nodelab/build.js from kingfisher5656/sibootX (main): edit the sources, not this.
 // Run it in Node.js Lab (or through app.js, which keeps it up to date). MIT licensed.
 'use strict';
 (function () {
@@ -3953,6 +3953,12 @@ const { sleep, Lock } = require('../util');
 const anisette = require('./anisette');
 
 const URL_BAG = 'https://gsa.apple.com/grandslam/GsService2/lookup';
+// The app the password exchange (`srpLogin`) says it comes from. Since 25
+// December 2026 Apple answers one that names none with -20970, "Your account
+// information was entered incorrectly", whatever the address, an empty one
+// included: it doesn't look the account up. With a name, any name, it does. The
+// other requests are read without one, so they're sent as before.
+const APP_NAME = 'siboot';
 const SERVER_LIST = 'https://servers.sidestore.io/servers.json';
 
 /** GrandSlam's client: a fresh connection per request (GSA has answered reused ones with 5xx). */
@@ -3962,12 +3968,16 @@ class LoginError extends Error {
   constructor(detail, message) { super(message === undefined ? detail : message); this.detail = detail; }
 }
 class WrongPassword extends LoginError {
-  constructor(d) { super(d, 'Apple rejected the email or password (' + d + '). If they are right, Apple may be limiting sign-ins: wait a while'); }
+  constructor(d) {
+    super(d, String(d).startsWith('-20970')
+      ? `Apple turned the sign-in down before checking your password (${d}). Check the email address for a typo. If it's right, a new password or more attempts won't help: check for a siboot X update`
+      : 'Apple rejected the email or password (' + d + '). If they are right, Apple may be limiting sign-ins: wait a while');
+  }
 }
 class IdentityRefused extends LoginError {
   constructor(d) { super(d, 'Apple refused the sign-in identity (' + d + ')'); }
 }
-/** -29004, "possible environment mismatch": since December 2026 Apple turns down about half of all new anisette
+/** -29004, "possible environment mismatch": since December 2026 Apple turns down most new anisette
  *  identities before it looks at the Apple ID, and never takes one it has turned down (SideInstaller 2.7.0). `picked`:
  *  only the server chosen in Settings was tried. */
 class IdentityMismatch extends IdentityRefused {
@@ -3980,8 +3990,9 @@ class IdentityMismatch extends IdentityRefused {
   }
 }
 // How many identities a sign-in offers Apple through one server before it gives up on -29004, and on how many servers:
-// with half of them refused, six fail together about once in 60 sign-ins.
-const MAX_IDENTITIES = 6;
+// Apple took 27 of 326 new ones on 2026-12-25 (every second one the day before), so twenty on each of two servers all
+// fail about once in 30 sign-ins. Each takes 3 to 4 seconds.
+const MAX_IDENTITIES = 20;
 const MAX_MISMATCHED = 2;
 /** gsa.apple.com didn't answer its first request, which uses no anisette data: every server would fail it the same way. */
 class AppleUnreachable extends Error {}
@@ -4166,8 +4177,8 @@ function resyncSim(response) {
   return null;
 }
 
-async function post(gs, url, body) {
-  try { return await gs.plistPost(url, body); } catch (e) {
+async function post(gs, url, body, extra = null) {
+  try { return await gs.plistPost(url, body, extra); } catch (e) {
     if (e instanceof LoginError) throw e;
     throw gsaFailure(e);
   }
@@ -4185,14 +4196,15 @@ async function srpLogin(gs, email, password) {
   const url = await other(() => gs.url('gsService'));
   let headers = await other(() => gs.headers());
   const client = new srp.Client(srp.GRANDSLAM);
+  const app = { 'X-Apple-Client-App-Name': module.exports.APP_NAME };
   const init = h => requestBody({ A2k: client.public(), cpd: h.cpd(), o: 'init', ps: ['s2k', 's2k_fo'], u: email });
 
-  let r1 = await post(gs, url, init(headers));
+  let r1 = await post(gs, url, init(headers), app);
   const sim = resyncSim(r1);
   if (sim !== null) {
     log('gsa: Apple asked for an anisette resync (hsc 434)');
     headers = await other(() => gs.resync(sim));
-    r1 = await post(gs, url, init(headers));
+    r1 = await post(gs, url, init(headers), app);
   }
   check(r1);
   const data = (d, k) => {
@@ -4212,7 +4224,7 @@ async function srpLogin(gs, email, password) {
   const x = srp.xWithoutUser(srp.GRANDSLAM, salt, derived);
   const session = await other(() => client.process(Buffer.from(email, 'utf8'), salt, bPub, x));
 
-  const r2 = await post(gs, url, requestBody({ M1: session.clientProof, c, cpd: headers.cpd(), o: 'complete', u: email }));
+  const r2 = await post(gs, url, requestBody({ M1: session.clientProof, c, cpd: headers.cpd(), o: 'complete', u: email }), app);
   check(r2);
   if (!srp.same(data(r2, 'M2'), session.serverProof)) throw new Other("Apple's server proof did not verify");
   const sealed = data(r2, 'spd');
@@ -4634,7 +4646,7 @@ async function probe(server, claim) {
   }
 }
 
-module.exports = { URL_BAG, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, IdentityMismatch, MAX_IDENTITIES, MAX_MISMATCHED,
+module.exports = { URL_BAG, APP_NAME, SERVER_LIST, httpClient, LoginError, WrongPassword, IdentityRefused, IdentityMismatch, MAX_IDENTITIES, MAX_MISMATCHED,
   AppleUnreachable, ServiceRefused, NoCode, Stop,
   Cancelled, Other, TokenRefused, SessionEnded, renew, saveRoute, savedAdvertised, check, requestBody, barePlist, GrandSlam, Account, resyncSim, srpLogin, DEVICES, Ways, waysOf, serviceError,
   sendCode, checkCode, CodePrompt, prompt, answerOf, secondFactor, appToken, loginOn, savedRoute, candidateServers, login, resume, probe };
@@ -12362,10 +12374,10 @@ MODULES["src/index.js"] = function (module, exports, require, __filename, __dirn
 // module for module, with nothing from npm.
 
 module.exports = {
-  VERSION: '2.11.0-nodelab.1',
+  VERSION: '2.11.1-nodelab.1',
   // Where siboot X is published: the bootstrap and Check for updates read
   // nodelab/bin/sibootx.js and nodelab/bin/latest.json from this branch.
-  REPOSITORY: 'iamgasgass/sibootX',
+  REPOSITORY: 'kingfisher5656/sibootX',
   BRANCH: 'main',
 };
 

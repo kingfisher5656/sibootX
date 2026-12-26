@@ -978,6 +978,13 @@ module.exports.main = async (argv, o) => { console.log('${version}', o.restarted
 let n = 0; module.exports.main = async (argv, o) => { console.log(o.restarted ? 'restarted' : 'first'); return o.restarted ? 0 : 'updated'; };`);
     r = spawnSync(process.execPath, [path.join(d, 'app.js')], { encoding: 'utf8', env: { ...process.env, SIBOOTX_HOME: home } });
     assert.strictEqual(r.stdout, 'first\nrestarted\n');
+    // A build from another repository is ignored even if its version is newer.
+    fs.writeFileSync(path.join(home, 'app', 'sibootx-0123456789abcdef.js'),
+      `// siboot X 9.9.9-nodelab.1 for Node.js Lab\n// One file, built by nodelab/build.js from iamgasgass/sibootX (main): edit the sources, not this.\nmodule.exports.main = async () => { console.log('other-repo'); return 0; };`);
+    fs.writeFileSync(path.join(d, 'sibootx.js'),
+      `// siboot X 2.11.1-nodelab.1 for Node.js Lab\n// One file, built by nodelab/build.js from ${require('../src/index').REPOSITORY} (main): edit the sources, not this.\nmodule.exports.main = async () => { console.log('this-repo'); return 0; };`);
+    r = spawnSync(process.execPath, [path.join(d, 'app.js')], { encoding: 'utf8', env: { ...process.env, SIBOOTX_HOME: home } });
+    assert.strictEqual(r.stdout, 'this-repo\n');
   });
 
   test("the build runs in Node.js Lab: no ICU-only regular expression, no timer's unref taken for granted", () => {

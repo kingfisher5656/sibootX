@@ -16,6 +16,12 @@ use super::anisette::{self, Anisette, Claim, ClientInfo, Headers, SERVERS};
 use crate::{logf, srp, state};
 
 const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
+/// The app the password exchange (`srp_login`) says it comes from. Since 25
+/// December 2026 Apple answers one that names none with -20970, "Your account
+/// information was entered incorrectly", whatever the address, an empty one
+/// included: it doesn't look the account up. With a name, any name, it does.
+/// The other requests are read without one, so they're sent as before.
+const APP_NAME: &str = "siboot";
 /// The anisette server list SideStore and iloader read.
 const SERVER_LIST: &str = "https://servers.sidestore.io/servers.json";
 /// GrandSlam's client: HTTP/1.1 with its fields as written (title case),
@@ -32,15 +38,17 @@ pub fn http_client() -> crate::http::Client {
 
 #[derive(Debug)]
 pub enum LoginError {
-    /// -20101 / -20970 / -22406, with Apple's own words. -22406 can also mean
-    /// Apple is throttling, or did not believe the anisette identity.
+    /// -20101 / -20970 / -22406, with Apple's own words. -20970 comes before
+    /// the password is sent: Apple knows no such address, or refuses siboot X
+    /// itself (`APP_NAME`). -22406 can also mean Apple is throttling, or did
+    /// not believe the anisette identity.
     WrongPassword(String),
     /// Apple refused this anisette identity (-80045/-80046/-23782): try another server.
     IdentityRefused(String),
     /// -29004, "possible environment mismatch": since December 2026 Apple
-    /// turns down about half of all new anisette identities before it looks
-    /// at the Apple ID, and never takes one it has turned down (SideInstaller
-    /// 2.7.0). True: only the server chosen in Settings was tried.
+    /// turns down most new anisette identities before it looks at the Apple
+    /// ID, and never takes one it has turned down (SideInstaller 2.7.0).
+    /// True: only the server chosen in Settings was tried.
     IdentityMismatch(bool),
     /// Apple's front end answered HTTP 503: it refuses the client claimed.
     ServiceRefused(String),
@@ -56,9 +64,10 @@ pub enum LoginError {
 }
 
 /// How many identities a sign-in offers Apple through one server before it
-/// gives up on -29004, and on how many servers: with half of them refused,
-/// six fail together about once in 60 sign-ins.
-const MAX_IDENTITIES: u32 = 6;
+/// gives up on -29004, and on how many servers: Apple took 27 of 326 new ones
+/// on 2026-12-25 (every second one the day before), so twenty on each of two
+/// servers all fail about once in 30 sign-ins. Each takes 3 to 4 seconds.
+const MAX_IDENTITIES: u32 = 20;
 const MAX_MISMATCHED: usize = 2;
 /// What an answer gsa.apple.com didn't give starts with.
 const NO_APPLE: &str = "gsa.apple.com: ";
@@ -71,6 +80,9 @@ fn session_ended(why: &str) -> String {
 impl std::fmt::Display for LoginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LoginError::WrongPassword(why) if why.starts_with("-20970") => write!(f,
+                "Apple turned the sign-in down before checking your password ({why}). Check the email address for a \
+                 typo. If it's right, a new password or more attempts won't help: check for a siboot X update"),
             LoginError::WrongPassword(why) => write!(f,
                 "Apple rejected the email or password ({why}). If you are sure they are right, Apple may be \
                  limiting sign-ins: wait a while before trying again"),
@@ -355,11 +367,18 @@ enum Stage {
     Sms(Dictionary),
 }
 
+fn app_name_headers() -> crate::http::HeaderMap {
+    let mut h = crate::http::HeaderMap::new();
+    h.insert("X-Apple-Client-App-Name", APP_NAME);
+    h
+}
+
 async fn srp_login(gs: &GrandSlam, email: &str, password: &str) -> Result<Stage, LoginError> {
     let url = gs.url("gsService").map_err(other)?;
     let headers = gs.headers().await.map_err(other)?;
     let group = srp::Group::rfc5054_2048_sha256();
     let client = srp::Client::new(&group);
+    let app = app_name_headers();
 
     let init = |headers: &Headers| {
         let mut init = Dictionary::new();
@@ -370,14 +389,14 @@ async fn srp_login(gs: &GrandSlam, email: &str, password: &str) -> Result<Stage,
         init.insert("u".into(), Value::String(email.into()));
         request_body(init)
     };
-    let mut r1 = gs.plist_post(&url, &init(&headers), None).await.map_err(gsa_failure)?;
+    let mut r1 = gs.plist_post(&url, &init(&headers), Some(app.clone())).await.map_err(gsa_failure)?;
     // Windows-library servers get hsc 434 (-22421) on a machine's first
     // sign-in, with resync data for ADI; once applied, the same request works.
     let mut headers = headers;
     if let Some(sim) = resync_sim(&r1) {
         logf!("gsa: Apple asked for an anisette resync (hsc 434)");
         headers = gs.resync(&sim).await.map_err(other)?;
-        r1 = gs.plist_post(&url, &init(&headers), None).await.map_err(gsa_failure)?;
+        r1 = gs.plist_post(&url, &init(&headers), Some(app.clone())).await.map_err(gsa_failure)?;
     }
     check(&r1)?;
     let data = |d: &Dictionary, k: &str| d.get(k).and_then(Value::as_data).map(<[u8]>::to_vec)
@@ -403,7 +422,7 @@ async fn srp_login(gs: &GrandSlam, email: &str, password: &str) -> Result<Stage,
     complete.insert("cpd".into(), Value::Dictionary(headers.cpd()));
     complete.insert("o".into(), Value::String("complete".into()));
     complete.insert("u".into(), Value::String(email.into()));
-    let r2 = gs.plist_post(&url, &request_body(complete), None).await.map_err(gsa_failure)?;
+    let r2 = gs.plist_post(&url, &request_body(complete), Some(app)).await.map_err(gsa_failure)?;
     check(&r2)?;
     if !session.verify_server(&data(&r2, "M2")?) {
         return Err(other("Apple's server proof did not verify"));
@@ -1028,7 +1047,7 @@ pub async fn probe(server: &str, claim: Claim) -> String {
 mod tests {
     use super::*;
 
-    /// -29004: another identity each time, six at most; the last is given up too.
+    /// -29004: another identity each time, 20 at most; the last is given up too.
     #[test]
     fn a_refused_identity_is_replaced() {
         let answer = |ec: i64| {
@@ -1049,11 +1068,15 @@ mod tests {
             (r, tried.get(), forgot.get())
         };
         assert!(matches!(run(3, -29004), (Ok(()), 4, 3)));
-        assert!(matches!(run(99, -29004), (Err(LoginError::IdentityMismatch(false)), 6, 6)));
+        assert!(matches!(run(99, -29004), (Err(LoginError::IdentityMismatch(false)), MAX_IDENTITIES, MAX_IDENTITIES)));
         assert!(matches!(run(1, -20101), (Err(LoginError::WrongPassword(_)), 1, 0)));
         assert!(!LoginError::IdentityMismatch(false).to_string().contains("Choose Auto"));
         let picked = LoginError::IdentityMismatch(true).to_string();
         assert!(picked.contains("It isn't about your Apple ID") && picked.ends_with("Choose Auto to let siboot X try the others when one fails."), "{picked}");
+        let bad_app = LoginError::WrongPassword("-20970 Your account information was entered incorrectly.".into()).to_string();
+        assert!(bad_app.contains("before checking your password (-20970") && !bad_app.contains("rejected the email or password"), "{bad_app}");
+        assert!(LoginError::WrongPassword("-20101 bad".into()).to_string().contains("rejected the email or password"));
+        assert_eq!(app_name_headers().get("X-Apple-Client-App-Name"), Some(APP_NAME));
     }
 
     /// The route keeps what the server advertises, in the lines the other

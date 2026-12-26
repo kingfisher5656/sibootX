@@ -12,9 +12,9 @@ use std::time::Duration;
 const BRANCH: &str = "main";
 
 /// The repository each build is published from: rootshell's from
-/// iamgasgass/sibootX, iSH's from the fork that carries it (../ish/install.sh's
+/// kingfisher5656/sibootX, iSH's from the fork that carries it (../ish/install.sh's
 /// REPO).
-const REPO: &str = if cfg!(feature = "ish") { "iamgasgass/sibootX" } else { "iamgasgass/sibootX" };
+const REPO: &str = if cfg!(feature = "ish") { "kingfisher5656/sibootX" } else { "kingfisher5656/sibootX" };
 /// The install script and the build, in the repository.
 const SCRIPT: &str = if cfg!(feature = "ish") { "ish/install.sh" } else { "rootshell/install.sh" };
 const BUILD: &str = if cfg!(feature = "ish") { "ish/bin/sibootx-i586" } else { "rootshell/bin/sibootx.wasm" };

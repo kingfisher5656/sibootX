@@ -29,14 +29,17 @@ const jsonBody = v => Buffer.from(JSON.stringify(v));
 class Apple {
   constructor(password, { status = {}, protocol = 's2k', keyOnHash = false, numbers = [], noDevices = false } = {}) {
     Object.assign(this, { password, status, protocol, keyOnHash, numbers, noDevices });
-    this.calls = []; this.code = '123456'; this.refuseSend = null; this.http = this;
+    this.calls = []; this.apps = []; this.code = '123456'; this.refuseSend = null; this.http = this;
   }
   url(key) { return 'https://gsa.example/' + key; }
   async headers() { return new FakeHeaders(); }
   baseHeaders() { return new http.Headers(); }
-  async plistPost(url, body) {
+  async plistPost(url, body, extra = null) {
     const r = body.Request;
+    const app = extra ? extra['X-Apple-Client-App-Name'] : null;
+    this.apps.push([r.o, app ?? null]);
     if (r.o === 'init') {
+      if (!app) return { Status: { ec: -20970, hsc: 200, em: 'Your account information was entered incorrectly.' } };
       this.email = r.u;
       this.salt = nodeCrypto.randomBytes(16);
       const iterations = 1000;
@@ -96,6 +99,29 @@ test('signed in, and the session data (s2k, s2k_fo; keyed on S or H(S))', async 
 
 test('a wrong password', async () => {
   await assert.rejects(login(new Apple('right'), 'wrong'), gsa.WrongPassword);
+});
+
+test('password exchange names the app and missing app gives -20970 message', async t => {
+  const apple = new Apple('right');
+  await login(apple);
+  assert.deepStrictEqual(apple.apps, [['init', gsa.APP_NAME], ['complete', gsa.APP_NAME]]);
+  const tok = [];
+  const tokenGs = {
+    url: key => 'https://gsa.example/' + key,
+    headers: async () => new FakeHeaders(),
+    plistPost: async (url, body, extra = null) => {
+      tok.push([body.Request.o, extra ? extra['X-Apple-Client-App-Name'] : null]);
+      return { Status: { ec: -20101, em: 'stop' } };
+    },
+  };
+  await assert.rejects(gsa.appToken(tokenGs, new gsa.Account('a@b.c', '1', 't', Buffer.alloc(32, 1), Buffer.from('c'))), gsa.WrongPassword);
+  assert.deepStrictEqual(tok, [['apptokens', null]]);
+  const old = gsa.APP_NAME;
+  gsa.APP_NAME = '';
+  t.after(() => { gsa.APP_NAME = old; });
+  await assert.rejects(login(new Apple('right')), e => e instanceof gsa.WrongPassword
+    && e.message.includes('before checking your password (-20970')
+    && !e.message.includes('rejected the email or password'));
 });
 
 test('what comes next', async () => {
