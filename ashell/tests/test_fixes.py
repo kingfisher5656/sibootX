@@ -343,5 +343,106 @@ class UnusualIpas(unittest.TestCase):
                              ["com.a.T.refresh", "com.a.refresh", "fixed"])
 
 
+class InstallRecovery(unittest.TestCase):
+    def test_tunnel_writer_error_marks_stack_down(self):
+        import queue
+        from sibootx.device import session as session_mod, tls_psk
+        t = session_mod.Tunnel.__new__(session_mod.Tunnel)
+        t.closed = False
+        t.outgoing = queue.Queue()
+        t.stack = tcp.Stack(bytes(16), bytes(15) + b"\1", 1500, t.outgoing.put)
+        t.sock = None
+
+        class BadWriter:
+            def write(self, data):
+                raise tls_psk.TlsError("broken pipe")
+
+        t.outgoing.put(b"x" * 60)
+        t._write(BadWriter())
+        self.assertIn("broken pipe", t.stack.down or "")
+
+    def test_install_or_ask_drops_session_and_resumes_on_lost(self):
+        a = app_mod.App()
+        ipa = os.path.join(helpers.scratch(), "resume.ipa")
+        with open(ipa, "wb") as f:
+            f.write(b"payload")
+        p = install.Prepared(ipa=ipa, name="App", bundle_id="a.T", extensions=0,
+                             info={"CFBundleVersion": "1", "CFBundleShortVersionString": "1.0"})
+        calls, dropped, opened = [], [0], [0]
+
+        def drop():
+            dropped[0] += 1
+            a.session = None
+
+        def dev(wait=True):
+            opened[0] += 1
+            a.session = "fresh-%d" % opened[0]
+            return a.session
+
+        def fake(session, prepared, status):
+            calls.append((session, prepared.staging, prepared.resuming, os.path.exists(prepared.ipa)))
+            if len(calls) == 1:
+                raise install.InstallLost("iOS wouldn't install the app (the device did not answer in time).")
+
+        a.drop_session = drop
+        a.device = dev
+        with mock.patch.object(install, "install", fake), \
+                mock.patch.object(services, "installed_apps", lambda s: []), \
+                mock.patch.object(app_mod.time, "sleep", lambda s: None):
+            a.install_or_ask("stale", p, "opts", None, None)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "stale")
+        self.assertFalse(calls[0][2])
+        self.assertEqual(calls[1][0], "fresh-1")
+        self.assertTrue(calls[1][2])
+        self.assertEqual(calls[0][1], calls[1][1])
+        self.assertTrue(calls[1][3])
+        self.assertEqual(dropped[0], 1)
+        self.assertFalse(os.path.exists(ipa))
+
+    def test_afc_write_file_skips_close_on_timeout(self):
+        ops, seen = [], []
+        afc = services.Afc(mock.Mock())
+
+        def fake_op(op, header_payload, data=b""):
+            ops.append(op)
+            if op == services.OP_OPEN:
+                return struct.pack("<Q", 7)
+            raise TimeoutError("the device did not answer in time")
+
+        afc._op = fake_op
+        ipa = os.path.join(helpers.scratch(), "t.ipa")
+        with open(ipa, "wb") as f:
+            f.write(b"hello")
+        with open(ipa, "rb") as f:
+            with self.assertRaises(TimeoutError):
+                afc.write_file("/PublicStaging/x.ipa", f, 5, lambda d, t: seen.append((d, t)))
+        self.assertEqual(ops, [services.OP_OPEN, services.OP_WRITE])
+        self.assertEqual(seen, [(0, 5)])
+
+    def test_install_or_ask_refuses_different_device_on_retry(self):
+        a = app_mod.App()
+        ipa = os.path.join(helpers.scratch(), "udid.ipa")
+        with open(ipa, "wb") as f:
+            f.write(b"payload")
+        p = install.Prepared(ipa=ipa, name="App", bundle_id="a.T", extensions=0,
+                             info={"CFBundleVersion": "1", "CFBundleShortVersionString": "1.0"})
+        calls = [0]
+
+        def fake(session, prepared, status):
+            calls[0] += 1
+            raise install.InstallLost("iOS wouldn't install the app (the device did not answer in time).")
+
+        a.drop_session = lambda: setattr(a, "session", None)
+        a.device = lambda wait=True: mock.Mock(udid="OTHER-DEVICE")
+        with mock.patch.object(install, "install", fake), \
+                mock.patch.object(services, "installed_apps", lambda s: []), \
+                mock.patch.object(app_mod.time, "sleep", lambda s: None):
+            with self.assertRaises(install.InstallLost):
+                a.install_or_ask(mock.Mock(udid="ORIG-DEVICE"), p, "opts", None, None)
+        self.assertEqual(calls[0], 1)
+        self.assertFalse(os.path.exists(ipa))
+
+
 if __name__ == "__main__":
     unittest.main()

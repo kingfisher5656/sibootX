@@ -133,3 +133,112 @@ test('TCP: an idle stack does not tick', async () => {
   assert.strictEqual(stack.timer, null);
   stack.linkDown('test over');
 });
+
+test('TCP: zero-window persist probe recovers when window update is lost', async () => {
+  const sent = [];
+  const stack = new tcp.Stack(OURS, THEIRS, 16000, p => sent.push(p));
+  try {
+    const connecting = stack.connect(5000, 5);
+    assert.strictEqual(sent.length, 1);
+    const port = sent[0].readUInt16BE(40), iss = sent[0].readUInt32BE(44);
+    const ack0 = (iss + 1) >>> 0;
+    const opts = Buffer.from([2, 4, 0x05, 0x78, 1, 3, 3, 0]);
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1000, ack0, tcp.SYN | tcp.ACK, Buffer.alloc(0), opts, 100));
+    const conn = await connecting;
+    sent.length = 0;
+
+    // Queue 500 bytes; peer ACKs first 100 bytes with window 0.
+    const payload = Buffer.alloc(500, 0x42);
+    await conn.writeAll(payload, 5);
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].subarray(60).length, 100);
+    sent.length = 0;
+
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1001, (ack0 + 100) >>> 0, tcp.ACK, Buffer.alloc(0), Buffer.alloc(0), 0));
+    assert.strictEqual(conn.c.peerWindow, 0);
+    assert.strictEqual(conn.c.inFlight(), 0);
+    assert.strictEqual(sent.length, 0);
+
+    // Advance retransmit deadline and tick: stack sends a 1-byte zero-window probe.
+    conn.c.retransmitAt = 0;
+    stack.tick();
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].readUInt32BE(44), (ack0 + 100) >>> 0);
+    assert.strictEqual(sent[0].subarray(60).length, 1);
+    sent.length = 0;
+
+    // Peer opens window and ACKs the 1-byte probe -> stack pumps remaining 399 bytes.
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1001, (ack0 + 101) >>> 0, tcp.ACK, Buffer.alloc(0), Buffer.alloc(0), 4096));
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].subarray(60).length, 399);
+  } finally { stack.linkDown('test over'); }
+});
+
+test('TCP: zero-window reopen without accepting probe rewinds and sends full segment', async () => {
+  const sent = [];
+  const stack = new tcp.Stack(OURS, THEIRS, 16000, p => sent.push(p));
+  try {
+    const connecting = stack.connect(5000, 5);
+    const port = sent[0].readUInt16BE(40), iss = sent[0].readUInt32BE(44);
+    const ack0 = (iss + 1) >>> 0;
+    const opts = Buffer.from([2, 4, 0x05, 0x78, 1, 3, 3, 0]);
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1000, ack0, tcp.SYN | tcp.ACK, Buffer.alloc(0), opts, 100));
+    const conn = await connecting;
+    sent.length = 0;
+
+    await conn.writeAll(Buffer.alloc(300, 0x43), 5);
+    sent.length = 0;
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1001, (ack0 + 100) >>> 0, tcp.ACK, Buffer.alloc(0), Buffer.alloc(0), 0));
+    conn.c.retransmitAt = 0;
+    stack.tick();
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].subarray(60).length, 1);
+    sent.length = 0;
+
+    // Peer dropped the 1-byte probe while window was 0, then sends a window update with ack == ack0 + 100.
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1001, (ack0 + 100) >>> 0, tcp.ACK, Buffer.alloc(0), Buffer.alloc(0), 4096));
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].readUInt32BE(44), (ack0 + 100) >>> 0);
+    assert.strictEqual(sent[0].subarray(60).length, 200);
+  } finally { stack.linkDown('test over'); }
+});
+
+test('TCP: stale segment does not overwrite open window with zero', async () => {
+  const sent = [];
+  const stack = new tcp.Stack(OURS, THEIRS, 16000, p => sent.push(p));
+  try {
+    const connecting = stack.connect(5000, 5);
+    const port = sent[0].readUInt16BE(40), iss = sent[0].readUInt32BE(44);
+    const ack0 = (iss + 1) >>> 0;
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1000, ack0, tcp.SYN | tcp.ACK, Buffer.alloc(0), Buffer.alloc(0), 4096));
+    const conn = await connecting;
+    // Newer segment advances seq to 1005 with open window 8192.
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1001, ack0, tcp.ACK | tcp.PSH, Buffer.from('hello'), Buffer.alloc(0), 8192));
+    assert.strictEqual(conn.c.peerWindow, 8192);
+    // Delayed older segment (seq 1000 < sndWl1=1001) carries stale window 0: ignored.
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1000, ack0, tcp.ACK, Buffer.alloc(0), Buffer.alloc(0), 0));
+    assert.strictEqual(conn.c.peerWindow, 8192);
+  } finally { stack.linkDown('test over'); }
+});
+
+test('TCP: overlapping incoming segment and out-of-order FIN are preserved', async () => {
+  const sent = [];
+  const stack = new tcp.Stack(OURS, THEIRS, 16000, p => sent.push(p));
+  try {
+    const connecting = stack.connect(5000, 5);
+    const port = sent[0].readUInt16BE(40), iss = sent[0].readUInt32BE(44);
+    const ack0 = (iss + 1) >>> 0;
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1000, ack0, tcp.SYN | tcp.ACK, Buffer.alloc(0), Buffer.alloc(0), 4096));
+    const conn = await connecting;
+
+    // Receive ABCD at 1001, then overlapping CDEF at 1003, then out-of-order FIN at 1009, then GH at 1007.
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1001, ack0, tcp.ACK | tcp.PSH, Buffer.from('ABCD')));
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1003, ack0, tcp.ACK | tcp.PSH, Buffer.from('CDEF')));
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1009, ack0, tcp.FIN | tcp.ACK, Buffer.alloc(0)));
+    assert.strictEqual(conn.c.eof, false);
+    stack.deliver(seg(THEIRS, OURS, 5000, port, 1007, ack0, tcp.ACK | tcp.PSH, Buffer.from('GH')));
+    assert.strictEqual(conn.c.eof, true);
+    assert.strictEqual((await conn.readExact(8, 2)).toString(), 'ABCDEFGH');
+    await assert.rejects(conn.readExact(1, 2), /closed the connection/);
+  } finally { stack.linkDown('test over'); }
+});

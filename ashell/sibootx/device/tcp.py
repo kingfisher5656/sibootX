@@ -16,12 +16,15 @@ import struct
 import threading
 import time
 
+from ..log import line as log
+
 FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
 OUR_WINDOW = 65535
 SEND_BUFFER = 1 << 20
 SEND_WINDOW = 1 << 20       # bytes in flight at most, whatever the peer's window says
 DEFAULT_MSS = 1220          # before the SYN-ACK names one: IPv6's minimum MTU minus headers
 TICK = 0.05
+STALL_TIMEOUT = 45.0        # s without ACK progress while data is queued/in flight
 
 
 class TcpError(Exception):
@@ -100,12 +103,16 @@ class _Conn:
         self.local_port, self.remote_port = local_port, remote_port
         self.established, self.iss = False, iss
         self.snd_una, self.snd_nxt, self.rcv_nxt = iss, (iss + 1) & 0xFFFFFFFF, 0
+        self.snd_wl1, self.snd_wl2 = 0, iss
         self.peer_window, self.peer_shift, self.mss = 65535, 0, DEFAULT_MSS
         self.out = _SendBuf()
         self.ooo = {}
         now = time.monotonic()
         self.rto, self.retransmit_at, self.syn_deadline = 0.4, now + 1, now + 10
+        self.last_ack_at = now
+        self.dup_acks, self.recover = 0, None
         self.fin_sent = self.fin_received = False
+        self.fin_seq = None
         self.closing = None
         self.incoming = bytearray()
         self.eof = False
@@ -131,7 +138,13 @@ class TcpConn:
                 raise TcpError(c.error)
             if not c.established or c.closing is not None:
                 raise TcpError("connection closed")
+            was_idle = not len(c.out)
             c.out.push(data)
+            if was_idle:
+                now = time.monotonic()
+                c.last_ack_at = now
+                if c.peer_window == 0:
+                    c.retransmit_at = now + c.rto
             s._pump(c)
             end = time.monotonic() + timeout
             while len(c.out) >= SEND_BUFFER and not c.error:
@@ -153,6 +166,8 @@ class TcpConn:
                 raise TcpError("the device closed the connection")
             left = end - time.monotonic()
             if left <= 0:
+                log("tcp: port %d timed out (in_flight=%d queued=%d peer_win=%d incoming=%d)" % (
+                    c.remote_port, c.in_flight(), len(c.out), c.peer_window, len(c.incoming)))
                 raise TimeoutError("the device did not answer in time")
             c.changed.wait(min(left, 1))
 
@@ -167,6 +182,11 @@ class TcpConn:
     def close(self):
         with self.stack.lock:
             self.stack._close(self.c)
+
+    def abort(self):
+        """Drops the connection at once without lingering for queued bytes to drain."""
+        with self.stack.lock:
+            self.stack._abort(self.c)
 
 
 class Stack:
@@ -209,6 +229,7 @@ class Stack:
         if not c.established:
             return
         sent = c.in_flight()
+        was_empty = sent == 0
         seq = c.snd_nxt
         window = min(c.peer_window, SEND_WINDOW)
         moved = False
@@ -223,7 +244,8 @@ class Stack:
             moved = True
         if moved:
             c.snd_nxt = seq
-            c.retransmit_at = time.monotonic() + c.rto
+            if was_empty:
+                c.retransmit_at = time.monotonic() + c.rto
 
     def _fail(self, c, why):
         if self.conns.get(c.local_port) is c:
@@ -286,18 +308,54 @@ class Stack:
                     shift = tcp_option(t[20:off], 3)
                     c.peer_shift = min(shift[0], 14) if shift else 0
                     c.snd_una, c.rcv_nxt, c.peer_window = ack, (seq + 1) & 0xFFFFFFFF, window
+                    c.snd_wl1, c.snd_wl2 = seq, ack
+                    c.last_ack_at = time.monotonic()
                     c.established = True
                     self._send_ack(c)
                     c.changed.notify_all()
                 return
             if flags & ACK and _le(c.snd_una, ack) and _le(ack, c.snd_nxt):
                 acked = (ack - c.snd_una) & 0xFFFFFFFF
+                prev_window = c.peer_window
+                if _lt(c.snd_wl1, seq) or (c.snd_wl1 == seq and _le(c.snd_wl2, ack)):
+                    c.peer_window = window << c.peer_shift
+                    c.snd_wl1, c.snd_wl2 = seq, ack
+                # Fast retransmit (RFC 5681) and NewReno (RFC 6582); window updates
+                # and zero-window ACKs do not count as duplicate ACKs.
+                resend = False
+                if not acked and not payload and not (flags & (SYN | FIN)) and c.in_flight() and \
+                        c.peer_window > 0 and c.peer_window == prev_window:
+                    c.dup_acks += 1
+                    if c.dup_acks == 3 and c.recover is None:
+                        resend = True
+                        c.recover = c.snd_nxt
+                elif acked:
+                    c.dup_acks = 0
+                    if c.recover is not None:
+                        if _lt(ack, c.recover):
+                            resend = True
+                        else:
+                            c.recover = None
                 c.out.consume(acked)
                 c.snd_una = ack
+                now = time.monotonic()
+                if resend and c.in_flight():
+                    self._segment(c, ACK | PSH, c.snd_una, c.out.range(0, min(c.in_flight(), c.mss)))
+                    c.retransmit_at = now + c.rto
                 if acked:
                     c.rto = 0.4
-                    c.retransmit_at = time.monotonic() + c.rto
-                c.peer_window = window << c.peer_shift
+                    c.last_ack_at = now
+                    if not resend:
+                        c.retransmit_at = now + c.rto
+                elif prev_window > 0 and c.peer_window == 0 and not c.in_flight() and len(c.out):
+                    c.retransmit_at = now + c.rto
+                elif prev_window == 0 and c.peer_window > 0:
+                    c.rto = 0.4
+                    c.last_ack_at = now
+                    if c.in_flight() == 1:
+                        # Peer reopened its window without accepting our 1-byte
+                        # probe: rewind so _pump sends a full segment at snd_una.
+                        c.snd_nxt = c.snd_una
                 if len(c.out) < SEND_BUFFER:
                     c.changed.notify_all()
                 if c.closing is not None and not len(c.out):
@@ -306,27 +364,40 @@ class Stack:
             # A segment from before what is awaited is answered too (RFC 9293 3.10.7.4), an empty one as well: it's
             # iOS's keepalive probe, or a SYN-ACK or FIN whose answer was lost. Unanswered, iOS resets a connection
             # that was silent for 30 s, an install it's still busy with above all (BariStore 1.6.4).
+            fin_end = (seq + len(payload)) & 0xFFFFFFFF
             need_ack = bool(payload) or _lt(seq, c.rcv_nxt)
             if payload:
-                if seq == c.rcv_nxt:
-                    c.rcv_nxt = (c.rcv_nxt + len(payload)) & 0xFFFFFFFF
-                    c.incoming += payload
-                    while c.ooo:
-                        s = min(c.ooo, key=lambda k: (k - c.rcv_nxt) & 0xFFFFFFFF)
-                        if s == c.rcv_nxt:
-                            data = c.ooo.pop(s)
-                            c.rcv_nxt = (c.rcv_nxt + len(data)) & 0xFFFFFFFF
-                            c.incoming += data
-                        elif _lt(s, c.rcv_nxt):
-                            c.ooo.pop(s)
-                        else:
-                            break
-                    c.changed.notify_all()
-                elif _lt(c.rcv_nxt, seq):
-                    c.ooo[seq] = bytes(payload)
-            if flags & FIN and (seq + len(payload)) & 0xFFFFFFFF == c.rcv_nxt and not c.fin_received:
+                if _lt(seq, c.rcv_nxt):
+                    overlap = (c.rcv_nxt - seq) & 0xFFFFFFFF
+                    payload = payload[overlap:] if overlap < len(payload) else b""
+                    seq = c.rcv_nxt
+                if payload:
+                    if seq == c.rcv_nxt:
+                        c.rcv_nxt = (c.rcv_nxt + len(payload)) & 0xFFFFFFFF
+                        c.incoming += payload
+                        while c.ooo:
+                            ready = [k for k in c.ooo if _le(k, c.rcv_nxt)]
+                            if not ready:
+                                break
+                            for s in ready:
+                                data = c.ooo.pop(s)
+                                overlap = (c.rcv_nxt - s) & 0xFFFFFFFF
+                                if overlap < len(data):
+                                    fresh = data[overlap:] if overlap else data
+                                    c.rcv_nxt = (c.rcv_nxt + len(fresh)) & 0xFFFFFFFF
+                                    c.incoming += fresh
+                        c.changed.notify_all()
+                    elif _lt(c.rcv_nxt, seq):
+                        old = c.ooo.get(seq)
+                        if old is None or len(payload) > len(old):
+                            c.ooo[seq] = bytes(payload)
+            if flags & FIN and not c.fin_received:
+                if fin_end == c.rcv_nxt or _lt(c.rcv_nxt, fin_end):
+                    c.fin_seq = fin_end
+            if c.fin_seq is not None and c.fin_seq == c.rcv_nxt and not c.fin_received:
                 c.rcv_nxt = (c.rcv_nxt + 1) & 0xFFFFFFFF
                 c.fin_received = c.eof = True
+                c.fin_seq = None
                 c.changed.notify_all()
                 need_ack = True
             if need_ack:
@@ -357,12 +428,37 @@ class Stack:
                     c.retransmit_at = now + 1
                 continue
             in_flight = c.in_flight()
+            if len(c.out) and now - c.last_ack_at > STALL_TIMEOUT:
+                log("tcp: port %d stalled for %.0f s (in_flight=%d queued=%d peer_win=%d)" % (
+                    c.remote_port, now - c.last_ack_at, in_flight, len(c.out), c.peer_window))
+                self._fail(c, "the device stopped taking data")
+                continue
             if in_flight and now >= c.retransmit_at:
                 self._segment(c, ACK | PSH, c.snd_una, c.out.range(0, min(in_flight, c.mss)))
+                c.dup_acks = 0
+                c.recover = None
                 c.rto = min(c.rto * 2, 4.0)
                 c.retransmit_at = now + c.rto
+            elif not in_flight and len(c.out) and c.peer_window == 0:
+                # Zero-window persist probe (RFC 9293 3.8.6.1): send 1 byte so a
+                # lost window update cannot deadlock the connection.
+                if now >= c.retransmit_at:
+                    self._segment(c, ACK | PSH, c.snd_una, c.out.range(0, 1))
+                    c.snd_nxt = (c.snd_una + 1) & 0xFFFFFFFF
+                    c.rto = min(c.rto * 2, 4.0)
+                    c.retransmit_at = now + c.rto
             elif in_flight < len(c.out):
                 self._pump(c)
+
+    def _abort(self, c):
+        if self.conns.get(c.local_port) is not c:
+            return
+        if c.established and not c.fin_sent:
+            c.fin_sent = True
+            self._segment(c, RST | ACK, c.snd_nxt)
+        del self.conns[c.local_port]
+        c.error = c.error or "connection closed"
+        c.changed.notify_all()
 
     def _close(self, c):
         """FIN once everything written has been acknowledged (or after 15 s)."""
@@ -385,7 +481,7 @@ class Stack:
         with self.lock:
             for c in list(self.conns.values()):
                 self._fail(c, why)
-            self.down = why
+            self.down = self.down or why
             self.stopped = True
             self.busy.notify_all()
 

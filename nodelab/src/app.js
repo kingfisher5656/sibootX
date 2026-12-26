@@ -1838,6 +1838,7 @@ class App {
 
     // 7 · Install.
     this.setStep('install', ACTIVE);
+    this.status('Preparing to send');
     this.checkCancel();
     session = await this.stillThere(session, away);
     try {
@@ -2312,32 +2313,64 @@ class App {
 
   // --- Install options and an app's own (BariStore's) ---------------------------------------------
 
-  /** Installs `prepared`. When iOS refuses an app whose extensions were signed
+  /** Installs `prepared`. When the tunnel or TCP connection stalls during
+   *  upload, drops the session, opens a fresh one and resumes where iOS left
+   *  off (up to 3 tries). When iOS refuses an app whose extensions were signed
    *  with its profile (Use main profile), the user picks another way
    *  (BariStore 1.3.4). [what was installed, the options it was signed with] */
   async installOrAsk(session, prepared, opts, ent, again) {
-    for (;;) {
-      let before = null, size = 0;
-      try {
-        before = await bounded(() => services.installedApps(session), 8, 'no app list');
-        size = fs.statSync(prepared.ipa).size;
-      } catch (e) { log(`install: no list of the apps before it: ${e.message}`); }
-      try {
-        await install.install(session, prepared, (stage, pct) => this.progress(`${stage} ${pct}%`, pct));
-        return [prepared, opts];
-      } catch (e) {
-        if (e instanceof install.Unconfirmed) {
-          if (before === null || !(await this.confirmLanded(prepared, before, size))) throw e;
-          log(`install: ${prepared.name} is on the iPhone: the lost answer was only the answer`);
-          return [prepared, opts];
+    const maxTries = 3;
+    const targetUdid = session && session.udid ? session.udid : null;
+    let remote = services.stagingPath(), attempt = 0, before = null, size = 0;
+    try {
+      for (;;) {
+        if (attempt === 0) {
+          before = null; size = 0;
+          try {
+            before = await bounded(() => services.installedApps(session), 8, 'no app list');
+            size = fs.statSync(prepared.ipa).size;
+          } catch (e) { log(`install: no list of the apps before it: ${e.message}`); }
         }
-        if (!(e instanceof install.InstallError)) throw e;
-        const other = await this.mainProfileRefused(e, opts, prepared, ent);
-        if (other === null) throw e;
-        opts = other;
-        this.status(`Signing ${prepared.name} again`);
-        prepared = await again(opts);
+        prepared.staging = remote; prepared.resuming = attempt > 0; prepared.keepIpa = true;
+        try {
+          await install.install(session, prepared, (stage, pct) => this.progress(`${stage} ${pct}%`, pct));
+          return [prepared, opts];
+        } catch (e) {
+          if (e instanceof install.Unconfirmed) {
+            if (before === null || !(await this.confirmLanded(prepared, before, size))) throw e;
+            log(`install: ${prepared.name} is on the iPhone: the lost answer was only the answer`);
+            return [prepared, opts];
+          }
+          if (e instanceof install.InstallLost) {
+            await this.dropSession();
+            attempt += 1;
+            if (attempt >= maxTries) throw e;
+            log(`install: the connection stalled (${e.message}); opening a new tunnel (try ${attempt} of ${maxTries - 1})`);
+            this.status(`Connecting to the iPhone again (${attempt}/${maxTries - 1})`);
+            await sleep(500 * attempt);
+            this.checkCancel();
+            try { session = await this.device(); } catch (reconnect) {
+              log(`install: couldn't reconnect (${reconnect.message || reconnect})`);
+              throw e;
+            }
+            if (targetUdid && session && session.udid && session.udid !== targetUdid) {
+              log(`install: reconnected to another device (${session.udid} != ${targetUdid}); stopping retry`);
+              throw e;
+            }
+            continue;
+          }
+          if (!(e instanceof install.InstallError)) throw e;
+          const other = await this.mainProfileRefused(e, opts, prepared, ent);
+          if (other === null) throw e;
+          if (prepared.ipa) remove(prepared.ipa);
+          opts = other;
+          this.status(`Signing ${prepared.name} again`);
+          prepared = await again(opts);
+          remote = services.stagingPath(); attempt = 0;
+        }
       }
+    } finally {
+      if (prepared.ipa) remove(prepared.ipa);
     }
   }
 

@@ -1845,6 +1845,7 @@ class App {
 
     // 7 · Install.
     this.setStep('install', ACTIVE);
+    this.status('Preparing to send');
     this.checkCancel();
     session = await this.stillThere(session, away);
     try {
@@ -2319,32 +2320,64 @@ class App {
 
   // --- Install options and an app's own (BariStore's) ---------------------------------------------
 
-  /** Installs `prepared`. When iOS refuses an app whose extensions were signed
+  /** Installs `prepared`. When the tunnel or TCP connection stalls during
+   *  upload, drops the session, opens a fresh one and resumes where iOS left
+   *  off (up to 3 tries). When iOS refuses an app whose extensions were signed
    *  with its profile (Use main profile), the user picks another way
    *  (BariStore 1.3.4). [what was installed, the options it was signed with] */
   async installOrAsk(session, prepared, opts, ent, again) {
-    for (;;) {
-      let before = null, size = 0;
-      try {
-        before = await bounded(() => services.installedApps(session), 8, 'no app list');
-        size = fs.statSync(prepared.ipa).size;
-      } catch (e) { log(`install: no list of the apps before it: ${e.message}`); }
-      try {
-        await install.install(session, prepared, (stage, pct) => this.progress(`${stage} ${pct}%`, pct));
-        return [prepared, opts];
-      } catch (e) {
-        if (e instanceof install.Unconfirmed) {
-          if (before === null || !(await this.confirmLanded(prepared, before, size))) throw e;
-          log(`install: ${prepared.name} is on the iPhone: the lost answer was only the answer`);
-          return [prepared, opts];
+    const maxTries = 3;
+    const targetUdid = session && session.udid ? session.udid : null;
+    let remote = services.stagingPath(), attempt = 0, before = null, size = 0;
+    try {
+      for (;;) {
+        if (attempt === 0) {
+          before = null; size = 0;
+          try {
+            before = await bounded(() => services.installedApps(session), 8, 'no app list');
+            size = fs.statSync(prepared.ipa).size;
+          } catch (e) { log(`install: no list of the apps before it: ${e.message}`); }
         }
-        if (!(e instanceof install.InstallError)) throw e;
-        const other = await this.mainProfileRefused(e, opts, prepared, ent);
-        if (other === null) throw e;
-        opts = other;
-        this.status(`Signing ${prepared.name} again`);
-        prepared = await again(opts);
+        prepared.staging = remote; prepared.resuming = attempt > 0; prepared.keepIpa = true;
+        try {
+          await install.install(session, prepared, (stage, pct) => this.progress(`${stage} ${pct}%`, pct));
+          return [prepared, opts];
+        } catch (e) {
+          if (e instanceof install.Unconfirmed) {
+            if (before === null || !(await this.confirmLanded(prepared, before, size))) throw e;
+            log(`install: ${prepared.name} is on the iPhone: the lost answer was only the answer`);
+            return [prepared, opts];
+          }
+          if (e instanceof install.InstallLost) {
+            await this.dropSession();
+            attempt += 1;
+            if (attempt >= maxTries) throw e;
+            log(`install: the connection stalled (${e.message}); opening a new tunnel (try ${attempt} of ${maxTries - 1})`);
+            this.status(`Connecting to the iPhone again (${attempt}/${maxTries - 1})`);
+            await sleep(500 * attempt);
+            this.checkCancel();
+            try { session = await this.device(); } catch (reconnect) {
+              log(`install: couldn't reconnect (${reconnect.message || reconnect})`);
+              throw e;
+            }
+            if (targetUdid && session && session.udid && session.udid !== targetUdid) {
+              log(`install: reconnected to another device (${session.udid} != ${targetUdid}); stopping retry`);
+              throw e;
+            }
+            continue;
+          }
+          if (!(e instanceof install.InstallError)) throw e;
+          const other = await this.mainProfileRefused(e, opts, prepared, ent);
+          if (other === null) throw e;
+          if (prepared.ipa) remove(prepared.ipa);
+          opts = other;
+          this.status(`Signing ${prepared.name} again`);
+          prepared = await again(opts);
+          remote = services.stagingPath(); attempt = 0;
+        }
       }
+    } finally {
+      if (prepared.ipa) remove(prepared.ipa);
     }
   }
 
@@ -7934,6 +7967,7 @@ class ServiceConn {
   }
 
   close() { this.conn.close(); }
+  abort() { if (typeof this.conn.abort === 'function') this.conn.abort(); else this.conn.close(); }
 
   async send(value) {
     const body = plist.dumpsXml(value);
@@ -8001,9 +8035,9 @@ async function deviceValues(session) {
 // --- AFC --------------------------------------------------------------------
 
 const AFC_MAGIC = Buffer.from('CFA6LPAA');
-const OP_STATUS = 0x01, OP_DATA = 0x02, OP_READ_DIR = 0x03, OP_REMOVE = 0x08, OP_MKDIR = 0x09;
+const OP_STATUS = 0x01, OP_DATA = 0x02, OP_READ_DIR = 0x03, OP_REMOVE = 0x08, OP_MKDIR = 0x09, OP_FILE_INFO = 0x0A;
 const OP_OPEN = 0x0D, OP_OPEN_RESULT = 0x0E, OP_READ = 0x0F, OP_WRITE = 0x10, OP_CLOSE = 0x14;
-const READ = 1, WRITE_TRUNCATE = 3;
+const READ = 1, WRITE_TRUNCATE = 3, APPEND = 5;
 const CHUNK = 1 << 20;
 
 const u64 = (...values) => {
@@ -8017,6 +8051,7 @@ class Afc {
   constructor(service) { this.s = service; this.packet = 0; }
   static async open(session) { return new Afc(await ServiceConn.open(session, AFC)); }
   close() { this.s.close(); }
+  abort() { this.s.abort(); }
 
   async op(op, headerPayload, data = Buffer.alloc(0)) {
     const thisLen = 40 + headerPayload.length;
@@ -8047,6 +8082,23 @@ class Afc {
   }
   remove(path) { return this.op(OP_REMOVE, cpath(path)); }
 
+  /** A file's size on the device, or null when it isn't there. */
+  async fileSize(path) {
+    let body;
+    try { body = await this.op(OP_FILE_INFO, cpath(path)); } catch (e) {
+      if (e instanceof ServiceError) return null;
+      throw e;
+    }
+    const parts = body.toString('utf8').split('\0');
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      if (parts[i] === 'st_size') {
+        const n = Number(parts[i + 1]);
+        return Number.isSafeInteger(n) && n >= 0 ? n : null;
+      }
+    }
+    return null;
+  }
+
   async fopen(path, mode) {
     const body = await this.op(OP_OPEN, Buffer.concat([u64(mode), cpath(path)]));
     if (body.length < 8) throw new ServiceError('AFC open without handle');
@@ -8055,20 +8107,21 @@ class Afc {
 
   fclose(handle) { return this.op(OP_CLOSE, u64(handle)); }
 
-  /** Writes the local file `file` (`total` bytes) to `path`, 1 MiB per write
-   * (each write is a round trip). The next megabyte is read from disk while
-   * the current one travels. */
-  async writeFile(path, file, total, progress = () => {}) {
-    const handle = await this.fopen(path, WRITE_TRUNCATE);
+  /** Writes the local file `file` (`total` bytes) to `path` (from `start` on
+   * when resuming), 1 MiB per write (each write is a round trip). The next
+   * megabyte is read from disk while the current one travels. */
+  async writeFile(path, file, total, progress = () => {}, start = 0) {
+    const handle = await this.fopen(path, start > 0 ? APPEND : WRITE_TRUNCATE);
     const fd = fs.openSync(file, 'r');
-    let sent = 0;
+    let sent = start;
     const readAt = pos => new Promise((resolve, reject) => {
       const buf = Buffer.allocUnsafe(Math.min(CHUNK, Math.max(total - pos, 0)));
       if (!buf.length) { resolve(buf); return; }
       fs.read(fd, buf, 0, buf.length, pos, (err, n) => (err ? reject(err) : resolve(buf.subarray(0, n))));
     });
     try {
-      let next = readAt(0);
+      progress(sent, total);
+      let next = readAt(start);
       for (;;) {
         const chunk = await next;
         if (!chunk.length) break;
@@ -8079,7 +8132,11 @@ class Afc {
         progress(sent, total);
       }
     } catch (e) {
-      try { await this.fclose(handle); } catch (_) { /* the first error matters */ }
+      // Only close over AFC when the transport is still healthy; a timed-out
+      // or broken stream would stall for another 60 s in OP_CLOSE.
+      if (e instanceof ServiceError) {
+        try { await this.fclose(handle); } catch (_) { /* the first error matters */ }
+      }
       throw e;
     } finally {
       fs.closeSync(fd);
@@ -8119,6 +8176,7 @@ class Afc {
 // --- installation_proxy -------------------------------------------------------
 
 const STAGING = '/PublicStaging';
+const stagingPath = () => STAGING + '/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
 
 /** The install was sent, but its final answer was lost: iOS may still be at it, reading the package, which is left
  *  where it is (`clearStaging` once that is known). */
@@ -8129,36 +8187,61 @@ class InstallUnconfirmed extends ServiceError {}
 async function clearStaging(session) {
   try {
     const afc = await Afc.open(session);
+    let aborted = false;
     try {
       for (const name of await afc.readDir(STAGING)) {
         if (name.startsWith('sibootx-') && name.endsWith('.ipa')) await afc.remove(STAGING + '/' + name);
       }
-    } finally { afc.close(); }
+    } catch (e) {
+      if (e instanceof TimeoutError || e instanceof TcpError) {
+        aborted = true;
+        if (typeof afc.abort === 'function') afc.abort(); else afc.close();
+      }
+      throw e;
+    } finally { if (!aborted) afc.close(); }
   } catch (e) { log("install: staging folder not cleared: " + e.message); }
 }
 
 /** Uploads the IPA at `ipa` to /PublicStaging and installs it as a developer
- * package. progress(status, percent). InstallUnconfirmed when iOS's answer to
- * the install was lost. */
-async function install(session, ipa, progress) {
-  await clearStaging(session);
-  const remote = STAGING + '/sibootx-' + crypto.randomBytes(6).toString('hex') + '.ipa';
+ * package. progress(status, percent). When `clear` is false and `remote`
+ * already holds part of the file, resumes from there. InstallUnconfirmed when
+ * iOS's answer to the install was lost. */
+async function install(session, ipa, progress, { remote = null, clear = true } = {}) {
+  if (clear) await clearStaging(session);
+  remote = remote || stagingPath();
   const started = Date.now();
   const size = fs.statSync(ipa).size;
   const afc = await Afc.open(session);
+  let aborted = false, start = 0;
   try {
     try { await afc.mkdir(STAGING); } catch (e) { if (!(e instanceof ServiceError)) throw e; }
+    if (!clear && typeof afc.fileSize === 'function') {
+      const there = await afc.fileSize(remote);
+      if (there !== null && there > 0 && there <= size) {
+        log('install: ' + Math.floor(there / 1e6) + ' of ' + Math.floor(size / 1e6) + ' MB on the iPhone already: going on from there');
+        start = there;
+      }
+    }
     let last = -1;
-    await afc.writeFile(remote, ipa, size, (done, total) => {
+    const cb = (done, total) => {
       const pct = Math.floor(done * 100 / Math.max(total, 1));
       if (pct !== last) { last = pct; progress('Sending', pct); }
-    });
+    };
+    if (start > 0) await afc.writeFile(remote, ipa, size, cb, start);
+    else await afc.writeFile(remote, ipa, size, cb);
+  } catch (e) {
+    if (e instanceof TimeoutError || e instanceof TcpError) {
+      aborted = true;
+      if (typeof afc.abort === 'function') afc.abort(); else afc.close();
+    }
+    throw e;
   } finally {
-    afc.close();
+    if (!aborted) afc.close();
   }
   const secs = Math.max((Date.now() - started) / 1000, 0.001);
-  log('install: sent ' + Math.floor(size / 1e6) + ' MB in ' + secs.toFixed(1) + ' s (' + (size / 1e6 / secs).toFixed(1) + ' MB/s)');
-  let unconfirmed = false;
+  const sent = Math.max(size - start, 0);
+  log('install: sent ' + Math.floor(sent / 1e6) + ' MB in ' + secs.toFixed(1) + ' s (' + (sent / 1e6 / secs).toFixed(1) + ' MB/s)');
+  let keepStaged = false;
   try {
     await using(session, INSTALL, async s => {
       await s.send({ Command: 'Install', ClientOptions: { PackageType: 'Developer' }, PackagePath: remote });
@@ -8166,7 +8249,7 @@ async function install(session, ipa, progress) {
         let reply;
         try { reply = await s.recv(300); } catch (e) {
           if (!(e instanceof TcpError || e instanceof TimeoutError)) throw e;
-          unconfirmed = true;
+          keepStaged = true;
           log("install: iOS's answer was lost: " + e.message);
           throw new InstallUnconfirmed("iOS's answer to the install was lost: check whether the app is on the iPhone before you try again");
         }
@@ -8179,8 +8262,11 @@ async function install(session, ipa, progress) {
         progress(status, Number.isInteger(pct) ? pct : 0);
       }
     });
+  } catch (e) {
+    if (e instanceof TimeoutError || e instanceof TcpError) keepStaged = true;
+    throw e;
   } finally {
-    if (!unconfirmed) await clearStaging(session);
+    if (!keepStaged) await clearStaging(session);
   }
 }
 
@@ -8286,7 +8372,7 @@ async function appContainer(session, bundleId, documentsOnly) {
 }
 
 module.exports = { LOCKDOWN, AFC, INSTALL, HOUSE_ARREST, MISAGENT, HEARTBEAT, AMFI, ServiceError, ServiceConn, using,
-  heartbeat, developerMode, deviceValues, Afc, clearStaging, InstallUnconfirmed, install, uninstall, installProfile, installProfiles, profiles, removeProfile, installedApps,
+  heartbeat, developerMode, deviceValues, Afc, stagingPath, clearStaging, InstallUnconfirmed, install, uninstall, installProfile, installProfiles, profiles, removeProfile, installedApps,
   SHOW_DEVELOPER_MODE, TURN_ON_DEVELOPER_MODE, developerModeRequest, appContainer };
 
 };
@@ -9287,6 +9373,9 @@ class Tunnel {
       }
     } catch (e) {
       this.outgoing = [];
+      if (!this.closed) log('device: the tunnel stopped sending: ' + e.message);
+      this.stack.linkDown('the tunnel closed: ' + e.message);
+      this.close();
     } finally {
       this.writing = false;
     }
@@ -9383,6 +9472,7 @@ MODULES["src/device/tcp.js"] = function (module, exports, require, __filename, _
 
 const crypto = require('crypto');
 const { TimeoutError } = require('../util');
+const { line: log } = require('../log');
 
 const FIN = 0x01, SYN = 0x02, RST = 0x04, PSH = 0x08, ACK = 0x10;
 const OUR_WINDOW = 65535;
@@ -9390,6 +9480,7 @@ const SEND_BUFFER = 1 << 20;
 const SEND_WINDOW = 1 << 20;
 const DEFAULT_MSS = 1220;
 const TICK = 50;
+const STALL_TIMEOUT = 45;
 
 class TcpError extends Error {}
 
@@ -9476,12 +9567,15 @@ class Conn {
     this.localPort = localPort; this.remotePort = remotePort;
     this.established = false; this.iss = iss;
     this.sndUna = iss; this.sndNxt = (iss + 1) >>> 0; this.rcvNxt = 0;
+    this.sndWl1 = 0; this.sndWl2 = iss;
     this.peerWindow = 65535; this.peerShift = 0; this.mss = DEFAULT_MSS;
     this.out = new SendBuf();
     this.ooo = new Map();
     const t = now();
     this.rto = 0.4; this.retransmitAt = t + 1; this.synDeadline = t + 10;
+    this.lastAckAt = t;
     this.finSent = false; this.finReceived = false;
+    this.finSeq = null;
     this.closing = null;
     this.incoming = []; this.incomingLen = 0;
     this.eof = false;
@@ -9502,7 +9596,13 @@ class TcpConn {
     const s = this.stack, c = this.c;
     if (c.error) throw new TcpError(c.error);
     if (!c.established || c.closing !== null) throw new TcpError('connection closed');
+    const wasIdle = !c.out.length;
     c.out.push(Buffer.from(data));
+    if (wasIdle) {
+      const t = now();
+      c.lastAckAt = t;
+      if (c.peerWindow === 0) c.retransmitAt = t + c.rto;
+    }
     s.pump(c);
     const end = now() + timeout;
     while (c.out.length >= SEND_BUFFER && !c.error) {
@@ -9519,7 +9619,10 @@ class TcpConn {
       if (c.error) throw new TcpError(c.error);
       if (c.eof) throw new TcpError('the device closed the connection');
       const left = end - now();
-      if (left <= 0) throw new TimeoutError('the device did not answer in time');
+      if (left <= 0) {
+        log(`tcp: port ${c.remotePort} timed out (in_flight=${c.inFlight()} queued=${c.out.length} peer_win=${c.peerWindow} incoming=${c.incomingLen})`);
+        throw new TimeoutError('the device did not answer in time');
+      }
       await c.changed.wait(Math.min(left, 1) * 1000);
     }
   }
@@ -9552,6 +9655,7 @@ class TcpConn {
   }
 
   close() { this.stack.close(this.c); }
+  abort() { this.stack.abort(this.c); }
 }
 
 /** The stack bound to one tunnel. `send` puts a raw IPv6 packet on the link;
@@ -9600,6 +9704,7 @@ class Stack {
   pump(c) {
     if (!c.established) return;
     let sent = c.inFlight(), seq = c.sndNxt, moved = false;
+    const wasEmpty = sent === 0;
     const window = Math.min(c.peerWindow, SEND_WINDOW);
     while (sent < c.out.length) {
       const room = window - sent;
@@ -9610,7 +9715,10 @@ class Stack {
       sent += n;
       moved = true;
     }
-    if (moved) { c.sndNxt = seq; c.retransmitAt = now() + c.rto; }
+    if (moved) {
+      c.sndNxt = seq;
+      if (wasEmpty) c.retransmitAt = now() + c.rto;
+    }
   }
 
   fail(c, why) {
@@ -9662,6 +9770,7 @@ class Stack {
         const shift = tcpOption(t.subarray(20, off), 3);
         c.peerShift = shift && shift.length ? Math.min(shift[0], 14) : 0;
         c.sndUna = ack; c.rcvNxt = (seq + 1) >>> 0; c.peerWindow = window;
+        c.sndWl1 = seq; c.sndWl2 = ack; c.lastAckAt = now();
         c.established = true;
         this.sendAck(c);
         c.changed.notifyAll();
@@ -9670,12 +9779,19 @@ class Stack {
     }
     if (flags & ACK && le(c.sndUna, ack) && le(ack, c.sndNxt)) {
       const acked = (ack - c.sndUna) >>> 0;
+      const prevWindow = c.peerWindow;
+      if (lt(c.sndWl1, seq) || (c.sndWl1 === seq && le(c.sndWl2, ack))) {
+        c.peerWindow = window * 2 ** c.peerShift;
+        c.sndWl1 = seq; c.sndWl2 = ack;
+      }
       // Fast retransmit (RFC 5681): the third duplicate ACK resends the
-      // oldest segment at once instead of waiting for the timer.
+      // oldest segment at once instead of waiting for the timer. Window
+      // updates and zero-window ACKs do not count as duplicate ACKs.
       // NewReno (RFC 6582): until everything sent before it is acknowledged,
       // each partial ACK resends the next hole too.
       let resend = false;
-      if (!acked && !payload.length && !(flags & (SYN | FIN)) && c.inFlight()) {
+      if (!acked && !payload.length && !(flags & (SYN | FIN)) && c.inFlight() &&
+          c.peerWindow > 0 && c.peerWindow === prevWindow) {
         if (++c.dupAcks === 3 && c.recover === null) { resend = true; c.recover = c.sndNxt; }
       } else if (acked) {
         c.dupAcks = 0;
@@ -9685,38 +9801,72 @@ class Stack {
       }
       c.out.consume(acked);
       c.sndUna = ack;
+      const tNow = now();
       if (resend && c.inFlight()) {
         this.segment(c, ACK | PSH, c.sndUna, c.out.range(0, Math.min(c.inFlight(), c.mss)));
-        c.retransmitAt = now() + c.rto;
+        c.retransmitAt = tNow + c.rto;
       }
-      if (acked && !resend) { c.rto = 0.4; c.retransmitAt = now() + c.rto; } else if (acked) c.rto = 0.4;
-      c.peerWindow = window * 2 ** c.peerShift;
+      if (acked) {
+        c.rto = 0.4;
+        c.lastAckAt = tNow;
+        if (!resend) c.retransmitAt = tNow + c.rto;
+      } else if (prevWindow > 0 && c.peerWindow === 0 && !c.inFlight() && c.out.length) {
+        c.retransmitAt = tNow + c.rto;
+      } else if (prevWindow === 0 && c.peerWindow > 0) {
+        c.rto = 0.4;
+        c.lastAckAt = tNow;
+        if (c.inFlight() === 1) {
+          // Peer reopened its window without accepting our 1-byte probe:
+          // rewind so pump() sends a full segment starting at sndUna.
+          c.sndNxt = c.sndUna;
+        }
+      }
       if (c.out.length < SEND_BUFFER) c.changed.notifyAll();
       if (c.closing !== null && !c.out.length) { this.close(c); return; }
     }
     // A segment below what is awaited is a keepalive probe (iOS sends one after some idle seconds, and resets the
     // connection when nothing comes back), or a repeat whose acknowledgment was lost: both are answered.
+    const finEnd = (seq + payload.length) >>> 0;
     let needAck = payload.length > 0 || lt(seq, c.rcvNxt);
-    if (payload.length) {
-      if (seq === c.rcvNxt) {
-        c.rcvNxt = (c.rcvNxt + payload.length) >>> 0;
-        c.incoming.push(Buffer.from(payload)); c.incomingLen += payload.length;
-        while (c.ooo.size) {
-          let s = null, best = Infinity;
-          for (const k of c.ooo.keys()) { const d = (k - c.rcvNxt) >>> 0; if (d < best) { best = d; s = k; } }
-          if (s === c.rcvNxt) {
-            const data = c.ooo.get(s); c.ooo.delete(s);
-            c.rcvNxt = (c.rcvNxt + data.length) >>> 0;
-            c.incoming.push(data); c.incomingLen += data.length;
-          } else if (lt(s, c.rcvNxt)) c.ooo.delete(s);
-          else break;
+    let dataSeq = seq, dataPayload = payload;
+    if (dataPayload.length) {
+      if (lt(dataSeq, c.rcvNxt)) {
+        const overlap = (c.rcvNxt - dataSeq) >>> 0;
+        dataPayload = overlap < dataPayload.length ? dataPayload.subarray(overlap) : Buffer.alloc(0);
+        dataSeq = c.rcvNxt;
+      }
+      if (dataPayload.length) {
+        if (dataSeq === c.rcvNxt) {
+          c.rcvNxt = (c.rcvNxt + dataPayload.length) >>> 0;
+          c.incoming.push(Buffer.from(dataPayload)); c.incomingLen += dataPayload.length;
+          while (c.ooo.size) {
+            const ready = [];
+            for (const k of c.ooo.keys()) if (le(k, c.rcvNxt)) ready.push(k);
+            if (!ready.length) break;
+            for (const s of ready) {
+              const data = c.ooo.get(s); c.ooo.delete(s);
+              const overlap = (c.rcvNxt - s) >>> 0;
+              if (overlap < data.length) {
+                const fresh = overlap ? data.subarray(overlap) : data;
+                c.rcvNxt = (c.rcvNxt + fresh.length) >>> 0;
+                c.incoming.push(fresh); c.incomingLen += fresh.length;
+              }
+            }
+          }
+          c.changed.notifyAll();
+        } else if (lt(c.rcvNxt, dataSeq)) {
+          const old = c.ooo.get(dataSeq);
+          if (!old || dataPayload.length > old.length) c.ooo.set(dataSeq, Buffer.from(dataPayload));
         }
-        c.changed.notifyAll();
-      } else if (lt(c.rcvNxt, seq)) c.ooo.set(seq, Buffer.from(payload));
+      }
     }
-    if (flags & FIN && ((seq + payload.length) >>> 0) === c.rcvNxt && !c.finReceived) {
+    if (flags & FIN && !c.finReceived) {
+      if (finEnd === c.rcvNxt || lt(c.rcvNxt, finEnd)) c.finSeq = finEnd;
+    }
+    if (c.finSeq !== null && c.finSeq === c.rcvNxt && !c.finReceived) {
       c.rcvNxt = (c.rcvNxt + 1) >>> 0;
       c.finReceived = c.eof = true;
+      c.finSeq = null;
       c.changed.notifyAll();
       needAck = true;
     }
@@ -9741,12 +9891,36 @@ class Stack {
         continue;
       }
       const inFlight = c.inFlight();
+      if (c.out.length && t - c.lastAckAt > STALL_TIMEOUT) {
+        log(`tcp: port ${c.remotePort} stalled for ${Math.round(t - c.lastAckAt)} s (in_flight=${inFlight} queued=${c.out.length} peer_win=${c.peerWindow})`);
+        this.fail(c, 'the device stopped taking data');
+        continue;
+      }
       if (inFlight && t >= c.retransmitAt) {
         this.segment(c, ACK | PSH, c.sndUna, c.out.range(0, Math.min(inFlight, c.mss)));
+        c.dupAcks = 0; c.recover = null;
         c.rto = Math.min(c.rto * 2, 4.0);
         c.retransmitAt = t + c.rto;
+      } else if (!inFlight && c.out.length && c.peerWindow === 0) {
+        // Zero-window persist probe (RFC 9293 3.8.6.1): send 1 byte so a lost
+        // window update cannot deadlock the connection.
+        if (t >= c.retransmitAt) {
+          this.segment(c, ACK | PSH, c.sndUna, c.out.range(0, 1));
+          c.sndNxt = (c.sndUna + 1) >>> 0;
+          c.rto = Math.min(c.rto * 2, 4.0);
+          c.retransmitAt = t + c.rto;
+        }
       } else if (inFlight < c.out.length) this.pump(c);
     }
+  }
+
+  /** Drops the connection at once without lingering for queued bytes to drain. */
+  abort(c) {
+    if (this.conns.get(c.localPort) !== c) return;
+    if (c.established && !c.finSent) { c.finSent = true; this.segment(c, RST | ACK, c.sndNxt); }
+    this.conns.delete(c.localPort);
+    c.error = c.error || 'connection closed';
+    c.changed.notifyAll();
   }
 
   /** FIN once everything written has been acknowledged (or after 15 s). */
@@ -9764,7 +9938,7 @@ class Stack {
 
   linkDown(why) {
     for (const c of Array.from(this.conns.values())) this.fail(c, why);
-    this.down = why;
+    this.down = this.down || why;
     this.stopped = true;
     clearInterval(this.timer);
     this.timer = null;
@@ -12399,6 +12573,9 @@ const state = require('./state');
 const resources = require('./resources');
 const portalMod = require('./apple/portal');
 const services = require('./device/services');
+const sessionMod = require('./device/session');
+const { TcpError } = require('./device/tcp');
+const { TimeoutError } = require('./util');
 const { line: log } = require('./log');
 const bundle = require('./sign/bundle');
 const codesign = require('./sign/codesign');
@@ -12419,6 +12596,8 @@ const LIVECONTAINER_COPIES = ['LiveContainer2', 'LiveContainer3'];
 class InstallError extends Error {}
 /** The install was sent, but iOS's answer was lost: only the iPhone knows whether the app is on it (`landed`). */
 class Unconfirmed extends InstallError {}
+/** The tunnel or TCP connection stalled or dropped before iOS answered the install. */
+class InstallLost extends InstallError {}
 
 /** What the user chose for an install, kept with the app so every later signing applies them. */
 /** What the user chose for an install, kept with the app so every later signing applies them; with what changes
@@ -12859,10 +13038,14 @@ function landed(prepared, before, apps) {
     (!old || (!!old.Path && !!now.Path && old.Path !== now.Path));
 }
 
-/** Installs the signed IPA, and removes it. */
+/** Installs the signed IPA, and removes it unless `prepared.keepIpa` is set. */
 async function install(session, prepared, status) {
+  const remote = prepared.staging || null;
+  const clear = !prepared.resuming;
+  const remove = !prepared.keepIpa;
   try {
-    await services.install(session, prepared.ipa, status);
+    if (remote === null && clear) await services.install(session, prepared.ipa, status);
+    else await services.install(session, prepared.ipa, status, { remote, clear });
   } catch (e) {
     if (e instanceof services.InstallUnconfirmed) throw new Unconfirmed(e.message);
     const m = String(e.message).toLowerCase();
@@ -12870,9 +13053,15 @@ async function install(session, prepared, status) {
       throw new InstallError(THREE_APPS);
     }
     if (m.includes('applicationverificationfailed')) throw new InstallError(`iOS refused the app's signature (${e.message}). Try again.`);
+    if (e instanceof TimeoutError || e instanceof TcpError ||
+        (e instanceof sessionMod.OpenError && !m.includes('does not offer'))) {
+      throw new InstallLost(`iOS wouldn't install the app (${e.message}).`);
+    }
     throw new InstallError(`iOS wouldn't install the app (${e.message}).`);
   } finally {
-    try { fs.unlinkSync(prepared.ipa); } catch (e) { /* gone */ }
+    if (remove) {
+      try { fs.unlinkSync(prepared.ipa); } catch (e) { /* gone */ }
+    }
   }
 }
 
@@ -13062,7 +13251,7 @@ async function installQuick(session, plans, fetched, status) {
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
   ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, runsOn, checkIos, THREE_APPS, customIdentifier, specialOf, Shared, Context,
-  date, leftOut, certificate, shared, Prepared, newIdentifier, identifiers, landed, Unconfirmed, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
+  date, leftOut, certificate, shared, Prepared, newIdentifier, identifiers, landed, Unconfirmed, InstallLost, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
   appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, APP_GROUPS, QUICK_AT_ONCE,
   ANOTHER_CERTIFICATE, APP_ID_EXPIRED, NO_NEW_PROFILE, Quick, wantedBy, quickPlans, fetchQuick, installQuick };
 

@@ -266,7 +266,8 @@ class TlsStream:
             raise TlsError(str(e) or "the connection closed") from e
         if not data:
             raise TlsError("the connection closed")
-        self.incoming.write(data)
+        with self.lock:
+            self.incoming.write(data)
 
     def _flush(self):
         with self.send_lock:
@@ -282,6 +283,7 @@ class TlsStream:
         """The next application data. Raises TlsError."""
         while True:
             with self.lock:
+                had = self.outgoing.pending
                 try:
                     data = self.tls.read(65536)
                 except ssl.SSLWantReadError:
@@ -290,7 +292,11 @@ class TlsStream:
                     data = b""
                 except ssl.SSLError as e:
                     raise TlsError(str(e)) from e
-            if self.outgoing.pending:
+                # Only flush what TLS itself produced while reading (alerts,
+                # key updates): the writer's data is the writer's to send, so
+                # the reader never blocks behind a slow socket write.
+                need_flush = self.outgoing.pending > had
+            if need_flush:
                 self._flush()
             if data is None:
                 self._fill()
@@ -300,12 +306,15 @@ class TlsStream:
             return data
 
     def write(self, data):
-        with self.lock:
-            try:
-                self.tls.write(data)
-            except ssl.SSLError as e:
-                raise TlsError(str(e)) from e
-        self._flush()
+        view = memoryview(data)
+        while view:
+            with self.lock:
+                try:
+                    n = self.tls.write(view)
+                except ssl.SSLError as e:
+                    raise TlsError(str(e)) from e
+            view = view[n:]
+            self._flush()
 
 
 class PlainStream:

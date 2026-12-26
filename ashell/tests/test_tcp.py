@@ -113,6 +113,76 @@ class Segments(unittest.TestCase):
             self.deliver(tcp.FIN | tcp.ACK, 1000)
             self.assertEqual(self.acks(), [1001])
 
+    def deliver_ex(self, flags, seq, ack=None, payload=b"", window=65535):
+        t = struct.pack(">HHIIBBHHH", 5000, self.port, seq, self.ack if ack is None else ack,
+                        5 << 4, flags, window, 0, 0) + payload
+        self.stack.deliver(struct.pack(">IHBB", 0x60000000, len(t), 6, 64) + self.theirs + self.ours + t)
+
+    def test_zero_window_probe_recovers_after_window_reopens(self):
+        self.conn.c.peer_window = 100
+        self.conn.write_all(b"A" * 400, timeout=5)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.sent[0]) - 60, 100)
+        self.sent.clear()
+        # Peer ACKs 100 bytes with window=0 -> zero in flight, 300 bytes queued.
+        self.deliver_ex(tcp.ACK, 1000, ack=(self.ack + 100) & 0xFFFFFFFF, window=0)
+        self.assertEqual((self.conn.c.peer_window, self.conn.c.in_flight()), (0, 0))
+        self.assertEqual(self.sent, [])
+        # Expire persist timer -> 1-byte probe sent.
+        self.conn.c.retransmit_at = 0
+        self.stack._tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(struct.unpack_from(">I", self.sent[0], 44)[0], (self.ack + 100) & 0xFFFFFFFF)
+        self.assertEqual(len(self.sent[0]) - 60, 1)
+        self.sent.clear()
+        # Peer opens window and ACKs probe -> remaining 299 bytes are pumped.
+        self.deliver_ex(tcp.ACK, 1000, ack=(self.ack + 101) & 0xFFFFFFFF, window=4096)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.sent[0]) - 60, 299)
+
+    def test_zero_window_reopen_without_accepting_probe_rewinds(self):
+        self.conn.c.peer_window = 100
+        self.conn.write_all(b"C" * 300, timeout=5)
+        self.sent.clear()
+        self.deliver_ex(tcp.ACK, 1000, ack=(self.ack + 100) & 0xFFFFFFFF, window=0)
+        self.conn.c.retransmit_at = 0
+        self.stack._tick()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.sent[0]) - 60, 1)
+        self.sent.clear()
+        # Peer dropped the 1-byte probe while window was 0, then reopened window at same ACK.
+        self.deliver_ex(tcp.ACK, 1000, ack=(self.ack + 100) & 0xFFFFFFFF, window=4096)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(struct.unpack_from(">I", self.sent[0], 44)[0], (self.ack + 100) & 0xFFFFFFFF)
+        self.assertEqual(len(self.sent[0]) - 60, 200)
+
+    def test_stale_segment_does_not_overwrite_open_window(self):
+        self.deliver_ex(tcp.ACK | tcp.PSH, 1000, payload=b"hi", window=8192)
+        self.assertEqual(self.conn.c.peer_window, 8192)
+        self.deliver_ex(tcp.ACK, 999, window=0)
+        self.assertEqual(self.conn.c.peer_window, 8192)
+
+    def test_overlapping_segment_and_out_of_order_fin(self):
+        self.deliver(tcp.ACK | tcp.PSH, 1000, b"ABCD")
+        self.deliver(tcp.ACK | tcp.PSH, 1002, b"CDEF")
+        self.deliver(tcp.FIN | tcp.ACK, 1008)
+        self.assertFalse(self.conn.c.eof)
+        self.deliver(tcp.ACK | tcp.PSH, 1006, b"GH")
+        self.assertTrue(self.conn.c.eof)
+        self.assertEqual(self.conn.read_exact(8, timeout=2), b"ABCDEFGH")
+        with self.assertRaises(tcp.TcpError):
+            self.conn.read_exact(1, timeout=2)
+
+    def test_fast_retransmit_on_three_dup_acks(self):
+        self.conn.c.mss = 100
+        self.conn.write_all(b"B" * 400, timeout=5)
+        self.assertEqual(len(self.sent), 4)
+        self.sent.clear()
+        for _ in range(3):
+            self.deliver_ex(tcp.ACK, 1000, ack=self.ack, window=65535)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(struct.unpack_from(">I", self.sent[0], 44)[0], self.ack)
+
 
 @unittest.skipUnless(SMOLPEER, "SMOLPEER (tests/peers/smolpeer) not built")
 class AgainstSmoltcp(unittest.TestCase):

@@ -243,3 +243,108 @@ test('names without the UTF-8 flag, and entries without Unix modes', async () =>
   assert.strictEqual(o.read(name).toString(), 'song');
   o.close();
 });
+
+test('tunnel writer failure marks stack down instead of hanging', async () => {
+  const sessionMod = require('../src/device/session');
+  const t = new sessionMod.Tunnel();
+  t.closed = false;
+  t.outgoing = [];
+  t.writing = false;
+  t.writer = { write: async () => { throw new Error('broken pipe'); } };
+  t.stack = new tcp.Stack(Buffer.alloc(16), Buffer.concat([Buffer.alloc(15), Buffer.from([1])]), 1500, p => t.enqueue(p));
+  t.enqueue(Buffer.alloc(60));
+  await new Promise(r => setTimeout(r, 20));
+  assert.ok(t.stack.down && t.stack.down.includes('broken pipe'), 'stack down: ' + t.stack.down);
+  assert.strictEqual(t.closed, true);
+});
+
+test('installOrAsk drops stalled session, reconnects and resumes upload', async () => {
+  const a = new appMod.App();
+  const ipa = path.join(helpers.scratch(), 'resume.ipa');
+  fs.writeFileSync(ipa, 'payload');
+  const p = new install.Prepared({ ipa, name: 'App', bundleId: 'a.T', extensions: 0,
+    info: { CFBundleVersion: '1', CFBundleShortVersionString: '1.0' } });
+  const calls = [];
+  let dropped = 0, devices = 0;
+  a.dropSession = async () => { dropped += 1; a.session = null; };
+  a.device = async () => { devices += 1; a.session = 'fresh-' + devices; return a.session; };
+  patch(services, 'installedApps', async () => []);
+  patch(install, 'install', async (session, prepared) => {
+    calls.push({ session, staging: prepared.staging, resuming: prepared.resuming, exists: fs.existsSync(prepared.ipa) });
+    if (calls.length === 1) throw new install.InstallLost("iOS wouldn't install the app (the device did not answer in time).");
+  });
+  await a.installOrAsk('stale', p, 'opts', null, null);
+  assert.strictEqual(calls.length, 2);
+  assert.strictEqual(calls[0].session, 'stale');
+  assert.strictEqual(calls[0].resuming, false);
+  assert.strictEqual(calls[1].session, 'fresh-1');
+  assert.strictEqual(calls[1].resuming, true);
+  assert.strictEqual(calls[1].staging, calls[0].staging);
+  assert.strictEqual(calls[1].exists, true, 'signed IPA kept across retry');
+  assert.strictEqual(dropped, 1);
+  assert.strictEqual(fs.existsSync(ipa), false, 'signed IPA removed once done');
+});
+
+test('AFC writeFile does not issue OP_CLOSE after a read timeout and supports resume', async () => {
+  const { TimeoutError } = require('../src/util');
+  const ops = [];
+  const fakeConn = {
+    async writeAll() {},
+    async readExact() {
+      const op = ops[ops.length - 1];
+      if (op === 0x0D) {
+        const h = Buffer.alloc(40); Buffer.from('CFA6LPAA').copy(h);
+        h.writeBigUInt64LE(48n, 8); h.writeBigUInt64LE(40n, 16); h.writeBigUInt64LE(0x0En, 32);
+        return h;
+      }
+      throw new TimeoutError('the device did not answer in time');
+    },
+    close() {}, abort() {},
+  };
+  const afc = new services.Afc({ conn: fakeConn, close() {}, abort() {} });
+  const origOp = afc.op.bind(afc);
+  afc.op = async (op, hp, data) => {
+    ops.push(op);
+    if (op === 0x0D) return Buffer.alloc(8, 1);
+    throw new TimeoutError('the device did not answer in time');
+  };
+  const ipa = path.join(helpers.scratch(), 't.ipa');
+  fs.writeFileSync(ipa, 'hello');
+  const seen = [];
+  await assert.rejects(afc.writeFile('/PublicStaging/x.ipa', ipa, 5, (d, t) => seen.push([d, t])), TimeoutError);
+  assert.deepStrictEqual(ops, [0x0D, 0x10], 'no OP_CLOSE after TimeoutError');
+  assert.deepStrictEqual(seen, [[0, 5]], '0% reported before first chunk completes');
+  void origOp;
+});
+
+test('installOrAsk refuses to resume onto a different device UDID', async () => {
+  const a = new appMod.App();
+  const ipa = path.join(helpers.scratch(), 'udid.ipa');
+  fs.writeFileSync(ipa, 'payload');
+  const p = new install.Prepared({ ipa, name: 'App', bundleId: 'a.T', extensions: 0,
+    info: { CFBundleVersion: '1', CFBundleShortVersionString: '1.0' } });
+  let calls = 0;
+  a.dropSession = async () => { a.session = null; };
+  a.device = async () => ({ udid: 'OTHER-DEVICE' });
+  patch(services, 'installedApps', async () => []);
+  patch(install, 'install', async () => {
+    calls += 1;
+    throw new install.InstallLost("iOS wouldn't install the app (the device did not answer in time).");
+  });
+  await assert.rejects(a.installOrAsk({ udid: 'ORIG-DEVICE' }, p, 'opts', null, null), install.InstallLost);
+  assert.strictEqual(calls, 1, 'never uploaded to the wrong device');
+  assert.strictEqual(fs.existsSync(ipa), false);
+});
+
+test('AFC writeFile closes local fd if initial progress callback cancels', async () => {
+  const afc = new services.Afc({ conn: { close() {}, abort() {} }, close() {}, abort() {} });
+  afc.op = async op => (op === 0x0D ? Buffer.alloc(8, 1) : Buffer.alloc(0));
+  const ipa = path.join(helpers.scratch(), 'cancel.ipa');
+  fs.writeFileSync(ipa, 'hello');
+  let openedFd = null;
+  const origOpen = fs.openSync;
+  patch(fs, 'openSync', (...args) => { openedFd = origOpen(...args); return openedFd; });
+  await assert.rejects(afc.writeFile('/PublicStaging/x.ipa', ipa, 5, () => { throw new Error('Install cancelled.'); }), /cancelled/);
+  assert.notStrictEqual(openedFd, null);
+  assert.throws(() => fs.fstatSync(openedFd), /EBADF/);
+});

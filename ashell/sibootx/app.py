@@ -1936,6 +1936,7 @@ class App:
 
         # 7 · Install.
         self.set_step("install", ACTIVE)
+        self.status("Preparing to send")
         self.check_cancel()
         session = self.still_there(session, away)
         try:
@@ -2506,33 +2507,74 @@ class App:
     # --- Install options and an app's own (BariStore's) ---------------------------------------------
 
     def install_or_ask(self, session, prepared, opts, ent, again):
-        """Installs `prepared`. When iOS refuses an app whose extensions were
+        """Installs `prepared`. When the tunnel or TCP connection stalls during
+        upload, drops the session, opens a fresh one and resumes where iOS
+        left off (up to 3 tries). When iOS refuses an app whose extensions were
         signed with its profile (Use main profile), the user picks another way
         (BariStore 1.3.4): an App ID for each extension, or without them; the
         app is signed again that way (`again(opts)`) and installed. What was
         installed, and the options it was signed with."""
-        while True:
-            before = None
-            try:
-                before = _bounded(lambda: services.installed_apps(session), 8, "no app list")
-            except Exception as e:
-                log("install: no list of the apps before it: %s" % e)
-            try:
-                size = os.path.getsize(prepared.ipa) if before is not None else 0
-                install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
-                return prepared, opts
-            except install.Unconfirmed:
-                if before is None or not self.confirm_landed(prepared, before, size):
-                    raise
-                log("install: %s is on the iPhone: the lost answer was only the answer" % prepared.name)
-                return prepared, opts
-            except install.InstallError as e:
-                other = self.main_profile_refused(e, opts, prepared, ent)
-                if other is None:
-                    raise
-                opts = other
-                self.status("Signing %s again" % prepared.name)
-                prepared = again(opts)
+        max_tries = 3
+        target_udid = getattr(session, "udid", None)
+        remote, attempt, before = services.staging_path(), 0, None
+        try:
+            while True:
+                if attempt == 0:
+                    before = None
+                    try:
+                        before = _bounded(lambda: services.installed_apps(session), 8, "no app list")
+                    except Exception as e:
+                        log("install: no list of the apps before it: %s" % e)
+                prepared.staging, prepared.resuming, prepared.keep_ipa = remote, attempt > 0, True
+                try:
+                    size = os.path.getsize(prepared.ipa) if before is not None else 0
+                    install.install(session, prepared, lambda stage, pct: self.progress("%s %d%%" % (stage, pct), pct))
+                    return prepared, opts
+                except install.Unconfirmed:
+                    if before is None or not self.confirm_landed(prepared, before, size):
+                        raise
+                    log("install: %s is on the iPhone: the lost answer was only the answer" % prepared.name)
+                    return prepared, opts
+                except install.InstallLost as e:
+                    self.drop_session()
+                    attempt += 1
+                    if attempt >= max_tries:
+                        raise
+                    log("install: the connection stalled (%s); opening a new tunnel (try %d of %d)" % (
+                        e, attempt, max_tries - 1))
+                    self.status("Connecting to the iPhone again (%d/%d)" % (attempt, max_tries - 1))
+                    time.sleep(0.5 * attempt)
+                    self.check_cancel()
+                    try:
+                        session = self.device()
+                    except Exception as reconnect:
+                        log("install: couldn't reconnect (%s)" % reconnect)
+                        raise e from reconnect
+                    if target_udid and getattr(session, "udid", None) and session.udid != target_udid:
+                        log("install: reconnected to another device (%s != %s); stopping retry" % (
+                            session.udid, target_udid))
+                        raise e
+                except install.InstallError as e:
+                    other = self.main_profile_refused(e, opts, prepared, ent)
+                    if other is None:
+                        raise
+                    ipa = getattr(prepared, "ipa", None)
+                    if ipa:
+                        try:
+                            os.remove(ipa)
+                        except OSError:
+                            pass
+                    opts = other
+                    self.status("Signing %s again" % prepared.name)
+                    prepared = again(opts)
+                    remote, attempt = services.staging_path(), 0
+        finally:
+            ipa = getattr(prepared, "ipa", None)
+            if ipa:
+                try:
+                    os.remove(ipa)
+                except OSError:
+                    pass
 
     def confirm_landed(self, prepared, before, size):
         """Whether the app is on the iPhone after all, when iOS's answer to

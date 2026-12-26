@@ -14,6 +14,9 @@ const state = require('./state');
 const resources = require('./resources');
 const portalMod = require('./apple/portal');
 const services = require('./device/services');
+const sessionMod = require('./device/session');
+const { TcpError } = require('./device/tcp');
+const { TimeoutError } = require('./util');
 const { line: log } = require('./log');
 const bundle = require('./sign/bundle');
 const codesign = require('./sign/codesign');
@@ -34,6 +37,8 @@ const LIVECONTAINER_COPIES = ['LiveContainer2', 'LiveContainer3'];
 class InstallError extends Error {}
 /** The install was sent, but iOS's answer was lost: only the iPhone knows whether the app is on it (`landed`). */
 class Unconfirmed extends InstallError {}
+/** The tunnel or TCP connection stalled or dropped before iOS answered the install. */
+class InstallLost extends InstallError {}
 
 /** What the user chose for an install, kept with the app so every later signing applies them. */
 /** What the user chose for an install, kept with the app so every later signing applies them; with what changes
@@ -474,10 +479,14 @@ function landed(prepared, before, apps) {
     (!old || (!!old.Path && !!now.Path && old.Path !== now.Path));
 }
 
-/** Installs the signed IPA, and removes it. */
+/** Installs the signed IPA, and removes it unless `prepared.keepIpa` is set. */
 async function install(session, prepared, status) {
+  const remote = prepared.staging || null;
+  const clear = !prepared.resuming;
+  const remove = !prepared.keepIpa;
   try {
-    await services.install(session, prepared.ipa, status);
+    if (remote === null && clear) await services.install(session, prepared.ipa, status);
+    else await services.install(session, prepared.ipa, status, { remote, clear });
   } catch (e) {
     if (e instanceof services.InstallUnconfirmed) throw new Unconfirmed(e.message);
     const m = String(e.message).toLowerCase();
@@ -485,9 +494,15 @@ async function install(session, prepared, status) {
       throw new InstallError(THREE_APPS);
     }
     if (m.includes('applicationverificationfailed')) throw new InstallError(`iOS refused the app's signature (${e.message}). Try again.`);
+    if (e instanceof TimeoutError || e instanceof TcpError ||
+        (e instanceof sessionMod.OpenError && !m.includes('does not offer'))) {
+      throw new InstallLost(`iOS wouldn't install the app (${e.message}).`);
+    }
     throw new InstallError(`iOS wouldn't install the app (${e.message}).`);
   } finally {
-    try { fs.unlinkSync(prepared.ipa); } catch (e) { /* gone */ }
+    if (remove) {
+      try { fs.unlinkSync(prepared.ipa); } catch (e) { /* gone */ }
+    }
   }
 }
 
@@ -677,6 +692,6 @@ async function installQuick(session, plans, fetched, status) {
 
 module.exports = { INCREASED_MEMORY, INCREASED_MEMORY_ENTITLEMENT, OFF, REQUIRED, PREFERRED, SIDESTORE, SIDESTORE_LC, LIVECONTAINER,
   ALTSTORE, STIKSTORE, STORES, KEEP_IT, LIVECONTAINER_COPIES, InstallError, Options, applyInfo, runsOn, checkIos, THREE_APPS, customIdentifier, specialOf, Shared, Context,
-  date, leftOut, certificate, shared, Prepared, newIdentifier, identifiers, landed, Unconfirmed, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
+  date, leftOut, certificate, shared, Prepared, newIdentifier, identifiers, landed, Unconfirmed, InstallLost, appIdName, fewer, INTERMEDIATES, ROOTS, chain, sealPairing,
   appIdCost, sign, signedPath, install, FIELDS, Installed, installed, remember, save, now, APP_GROUPS, QUICK_AT_ONCE,
   ANOTHER_CERTIFICATE, APP_ID_EXPIRED, NO_NEW_PROFILE, Quick, wantedBy, quickPlans, fetchQuick, installQuick };

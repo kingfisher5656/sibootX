@@ -13,6 +13,7 @@
 
 const crypto = require('crypto');
 const { TimeoutError } = require('../util');
+const { line: log } = require('../log');
 
 const FIN = 0x01, SYN = 0x02, RST = 0x04, PSH = 0x08, ACK = 0x10;
 const OUR_WINDOW = 65535;
@@ -20,6 +21,7 @@ const SEND_BUFFER = 1 << 20;
 const SEND_WINDOW = 1 << 20;
 const DEFAULT_MSS = 1220;
 const TICK = 50;
+const STALL_TIMEOUT = 45;
 
 class TcpError extends Error {}
 
@@ -106,12 +108,15 @@ class Conn {
     this.localPort = localPort; this.remotePort = remotePort;
     this.established = false; this.iss = iss;
     this.sndUna = iss; this.sndNxt = (iss + 1) >>> 0; this.rcvNxt = 0;
+    this.sndWl1 = 0; this.sndWl2 = iss;
     this.peerWindow = 65535; this.peerShift = 0; this.mss = DEFAULT_MSS;
     this.out = new SendBuf();
     this.ooo = new Map();
     const t = now();
     this.rto = 0.4; this.retransmitAt = t + 1; this.synDeadline = t + 10;
+    this.lastAckAt = t;
     this.finSent = false; this.finReceived = false;
+    this.finSeq = null;
     this.closing = null;
     this.incoming = []; this.incomingLen = 0;
     this.eof = false;
@@ -132,7 +137,13 @@ class TcpConn {
     const s = this.stack, c = this.c;
     if (c.error) throw new TcpError(c.error);
     if (!c.established || c.closing !== null) throw new TcpError('connection closed');
+    const wasIdle = !c.out.length;
     c.out.push(Buffer.from(data));
+    if (wasIdle) {
+      const t = now();
+      c.lastAckAt = t;
+      if (c.peerWindow === 0) c.retransmitAt = t + c.rto;
+    }
     s.pump(c);
     const end = now() + timeout;
     while (c.out.length >= SEND_BUFFER && !c.error) {
@@ -149,7 +160,10 @@ class TcpConn {
       if (c.error) throw new TcpError(c.error);
       if (c.eof) throw new TcpError('the device closed the connection');
       const left = end - now();
-      if (left <= 0) throw new TimeoutError('the device did not answer in time');
+      if (left <= 0) {
+        log(`tcp: port ${c.remotePort} timed out (in_flight=${c.inFlight()} queued=${c.out.length} peer_win=${c.peerWindow} incoming=${c.incomingLen})`);
+        throw new TimeoutError('the device did not answer in time');
+      }
       await c.changed.wait(Math.min(left, 1) * 1000);
     }
   }
@@ -182,6 +196,7 @@ class TcpConn {
   }
 
   close() { this.stack.close(this.c); }
+  abort() { this.stack.abort(this.c); }
 }
 
 /** The stack bound to one tunnel. `send` puts a raw IPv6 packet on the link;
@@ -230,6 +245,7 @@ class Stack {
   pump(c) {
     if (!c.established) return;
     let sent = c.inFlight(), seq = c.sndNxt, moved = false;
+    const wasEmpty = sent === 0;
     const window = Math.min(c.peerWindow, SEND_WINDOW);
     while (sent < c.out.length) {
       const room = window - sent;
@@ -240,7 +256,10 @@ class Stack {
       sent += n;
       moved = true;
     }
-    if (moved) { c.sndNxt = seq; c.retransmitAt = now() + c.rto; }
+    if (moved) {
+      c.sndNxt = seq;
+      if (wasEmpty) c.retransmitAt = now() + c.rto;
+    }
   }
 
   fail(c, why) {
@@ -292,6 +311,7 @@ class Stack {
         const shift = tcpOption(t.subarray(20, off), 3);
         c.peerShift = shift && shift.length ? Math.min(shift[0], 14) : 0;
         c.sndUna = ack; c.rcvNxt = (seq + 1) >>> 0; c.peerWindow = window;
+        c.sndWl1 = seq; c.sndWl2 = ack; c.lastAckAt = now();
         c.established = true;
         this.sendAck(c);
         c.changed.notifyAll();
@@ -300,12 +320,19 @@ class Stack {
     }
     if (flags & ACK && le(c.sndUna, ack) && le(ack, c.sndNxt)) {
       const acked = (ack - c.sndUna) >>> 0;
+      const prevWindow = c.peerWindow;
+      if (lt(c.sndWl1, seq) || (c.sndWl1 === seq && le(c.sndWl2, ack))) {
+        c.peerWindow = window * 2 ** c.peerShift;
+        c.sndWl1 = seq; c.sndWl2 = ack;
+      }
       // Fast retransmit (RFC 5681): the third duplicate ACK resends the
-      // oldest segment at once instead of waiting for the timer.
+      // oldest segment at once instead of waiting for the timer. Window
+      // updates and zero-window ACKs do not count as duplicate ACKs.
       // NewReno (RFC 6582): until everything sent before it is acknowledged,
       // each partial ACK resends the next hole too.
       let resend = false;
-      if (!acked && !payload.length && !(flags & (SYN | FIN)) && c.inFlight()) {
+      if (!acked && !payload.length && !(flags & (SYN | FIN)) && c.inFlight() &&
+          c.peerWindow > 0 && c.peerWindow === prevWindow) {
         if (++c.dupAcks === 3 && c.recover === null) { resend = true; c.recover = c.sndNxt; }
       } else if (acked) {
         c.dupAcks = 0;
@@ -315,38 +342,72 @@ class Stack {
       }
       c.out.consume(acked);
       c.sndUna = ack;
+      const tNow = now();
       if (resend && c.inFlight()) {
         this.segment(c, ACK | PSH, c.sndUna, c.out.range(0, Math.min(c.inFlight(), c.mss)));
-        c.retransmitAt = now() + c.rto;
+        c.retransmitAt = tNow + c.rto;
       }
-      if (acked && !resend) { c.rto = 0.4; c.retransmitAt = now() + c.rto; } else if (acked) c.rto = 0.4;
-      c.peerWindow = window * 2 ** c.peerShift;
+      if (acked) {
+        c.rto = 0.4;
+        c.lastAckAt = tNow;
+        if (!resend) c.retransmitAt = tNow + c.rto;
+      } else if (prevWindow > 0 && c.peerWindow === 0 && !c.inFlight() && c.out.length) {
+        c.retransmitAt = tNow + c.rto;
+      } else if (prevWindow === 0 && c.peerWindow > 0) {
+        c.rto = 0.4;
+        c.lastAckAt = tNow;
+        if (c.inFlight() === 1) {
+          // Peer reopened its window without accepting our 1-byte probe:
+          // rewind so pump() sends a full segment starting at sndUna.
+          c.sndNxt = c.sndUna;
+        }
+      }
       if (c.out.length < SEND_BUFFER) c.changed.notifyAll();
       if (c.closing !== null && !c.out.length) { this.close(c); return; }
     }
     // A segment below what is awaited is a keepalive probe (iOS sends one after some idle seconds, and resets the
     // connection when nothing comes back), or a repeat whose acknowledgment was lost: both are answered.
+    const finEnd = (seq + payload.length) >>> 0;
     let needAck = payload.length > 0 || lt(seq, c.rcvNxt);
-    if (payload.length) {
-      if (seq === c.rcvNxt) {
-        c.rcvNxt = (c.rcvNxt + payload.length) >>> 0;
-        c.incoming.push(Buffer.from(payload)); c.incomingLen += payload.length;
-        while (c.ooo.size) {
-          let s = null, best = Infinity;
-          for (const k of c.ooo.keys()) { const d = (k - c.rcvNxt) >>> 0; if (d < best) { best = d; s = k; } }
-          if (s === c.rcvNxt) {
-            const data = c.ooo.get(s); c.ooo.delete(s);
-            c.rcvNxt = (c.rcvNxt + data.length) >>> 0;
-            c.incoming.push(data); c.incomingLen += data.length;
-          } else if (lt(s, c.rcvNxt)) c.ooo.delete(s);
-          else break;
+    let dataSeq = seq, dataPayload = payload;
+    if (dataPayload.length) {
+      if (lt(dataSeq, c.rcvNxt)) {
+        const overlap = (c.rcvNxt - dataSeq) >>> 0;
+        dataPayload = overlap < dataPayload.length ? dataPayload.subarray(overlap) : Buffer.alloc(0);
+        dataSeq = c.rcvNxt;
+      }
+      if (dataPayload.length) {
+        if (dataSeq === c.rcvNxt) {
+          c.rcvNxt = (c.rcvNxt + dataPayload.length) >>> 0;
+          c.incoming.push(Buffer.from(dataPayload)); c.incomingLen += dataPayload.length;
+          while (c.ooo.size) {
+            const ready = [];
+            for (const k of c.ooo.keys()) if (le(k, c.rcvNxt)) ready.push(k);
+            if (!ready.length) break;
+            for (const s of ready) {
+              const data = c.ooo.get(s); c.ooo.delete(s);
+              const overlap = (c.rcvNxt - s) >>> 0;
+              if (overlap < data.length) {
+                const fresh = overlap ? data.subarray(overlap) : data;
+                c.rcvNxt = (c.rcvNxt + fresh.length) >>> 0;
+                c.incoming.push(fresh); c.incomingLen += fresh.length;
+              }
+            }
+          }
+          c.changed.notifyAll();
+        } else if (lt(c.rcvNxt, dataSeq)) {
+          const old = c.ooo.get(dataSeq);
+          if (!old || dataPayload.length > old.length) c.ooo.set(dataSeq, Buffer.from(dataPayload));
         }
-        c.changed.notifyAll();
-      } else if (lt(c.rcvNxt, seq)) c.ooo.set(seq, Buffer.from(payload));
+      }
     }
-    if (flags & FIN && ((seq + payload.length) >>> 0) === c.rcvNxt && !c.finReceived) {
+    if (flags & FIN && !c.finReceived) {
+      if (finEnd === c.rcvNxt || lt(c.rcvNxt, finEnd)) c.finSeq = finEnd;
+    }
+    if (c.finSeq !== null && c.finSeq === c.rcvNxt && !c.finReceived) {
       c.rcvNxt = (c.rcvNxt + 1) >>> 0;
       c.finReceived = c.eof = true;
+      c.finSeq = null;
       c.changed.notifyAll();
       needAck = true;
     }
@@ -371,12 +432,36 @@ class Stack {
         continue;
       }
       const inFlight = c.inFlight();
+      if (c.out.length && t - c.lastAckAt > STALL_TIMEOUT) {
+        log(`tcp: port ${c.remotePort} stalled for ${Math.round(t - c.lastAckAt)} s (in_flight=${inFlight} queued=${c.out.length} peer_win=${c.peerWindow})`);
+        this.fail(c, 'the device stopped taking data');
+        continue;
+      }
       if (inFlight && t >= c.retransmitAt) {
         this.segment(c, ACK | PSH, c.sndUna, c.out.range(0, Math.min(inFlight, c.mss)));
+        c.dupAcks = 0; c.recover = null;
         c.rto = Math.min(c.rto * 2, 4.0);
         c.retransmitAt = t + c.rto;
+      } else if (!inFlight && c.out.length && c.peerWindow === 0) {
+        // Zero-window persist probe (RFC 9293 3.8.6.1): send 1 byte so a lost
+        // window update cannot deadlock the connection.
+        if (t >= c.retransmitAt) {
+          this.segment(c, ACK | PSH, c.sndUna, c.out.range(0, 1));
+          c.sndNxt = (c.sndUna + 1) >>> 0;
+          c.rto = Math.min(c.rto * 2, 4.0);
+          c.retransmitAt = t + c.rto;
+        }
       } else if (inFlight < c.out.length) this.pump(c);
     }
+  }
+
+  /** Drops the connection at once without lingering for queued bytes to drain. */
+  abort(c) {
+    if (this.conns.get(c.localPort) !== c) return;
+    if (c.established && !c.finSent) { c.finSent = true; this.segment(c, RST | ACK, c.sndNxt); }
+    this.conns.delete(c.localPort);
+    c.error = c.error || 'connection closed';
+    c.changed.notifyAll();
   }
 
   /** FIN once everything written has been acknowledged (or after 15 s). */
@@ -394,7 +479,7 @@ class Stack {
 
   linkDown(why) {
     for (const c of Array.from(this.conns.values())) this.fail(c, why);
-    this.down = why;
+    this.down = this.down || why;
     this.stopped = true;
     clearInterval(this.timer);
     this.timer = null;

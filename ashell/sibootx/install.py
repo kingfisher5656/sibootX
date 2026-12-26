@@ -31,7 +31,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import catalog, der, state
 from .apple import portal as portal_mod
-from .device import services
+from .device import services, session as session_mod, tcp
 from .log import line as log
 from .sign import bundle, codesign, p12
 
@@ -617,10 +617,20 @@ class Unconfirmed(InstallError):
     """The install was sent, but iOS's answer was lost: only the iPhone knows whether the app is on it (`landed`)."""
 
 
+class InstallLost(InstallError):
+    """The tunnel or TCP connection stalled or dropped before iOS answered the install."""
+
+
 def install(session, prepared, status):
-    """Installs the signed IPA, and removes it."""
+    """Installs the signed IPA, and removes it unless `prepared.keep_ipa` is set."""
+    remote = getattr(prepared, "staging", None)
+    clear = not getattr(prepared, "resuming", False)
+    remove = not getattr(prepared, "keep_ipa", False)
     try:
-        services.install(session, prepared.ipa, status)
+        if remote is None and clear:
+            services.install(session, prepared.ipa, status)
+        else:
+            services.install(session, prepared.ipa, status, remote=remote, clear=clear)
     except services.InstallUnconfirmed as e:
         raise Unconfirmed(str(e))
     except (services.ServiceError, OSError, Exception) as e:
@@ -629,12 +639,16 @@ def install(session, prepared, status):
             raise InstallError(THREE_APPS)
         if "applicationverificationfailed" in m:
             raise InstallError("iOS refused the app's signature (%s). Try again." % e)
+        if isinstance(e, (TimeoutError, tcp.TcpError)) or (
+                isinstance(e, session_mod.OpenError) and isinstance(e.__cause__, tcp.TcpError)):
+            raise InstallLost("iOS wouldn't install the app (%s)." % e) from e
         raise InstallError("iOS wouldn't install the app (%s)." % e)
     finally:
-        try:
-            os.remove(prepared.ipa)
-        except OSError:
-            pass
+        if remove:
+            try:
+                os.remove(prepared.ipa)
+            except OSError:
+                pass
 
 
 # Installed: what siboot X remembers about an app it installed, for a refresh

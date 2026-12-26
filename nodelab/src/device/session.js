@@ -994,6 +994,9 @@ class Tunnel {
       }
     } catch (e) {
       this.outgoing = [];
+      if (!this.closed) log('device: the tunnel stopped sending: ' + e.message);
+      this.stack.linkDown('the tunnel closed: ' + e.message);
+      this.close();
     } finally {
       this.writing = false;
     }

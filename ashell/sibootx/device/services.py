@@ -54,6 +54,10 @@ class ServiceConn:
     def close(self):
         self.conn.close()
 
+    def abort(self):
+        abort = getattr(self.conn, "abort", None)
+        (abort or self.conn.close)()
+
     def send(self, value):
         body = plistlib.dumps(value, fmt=plistlib.FMT_XML)
         self.conn.write_all(struct.pack(">I", len(body)) + body)
@@ -129,9 +133,9 @@ def device_values(session):
 # --- AFC -----------------------------------------------------------------------
 
 AFC_MAGIC = b"CFA6LPAA"
-OP_STATUS, OP_DATA, OP_READ_DIR, OP_REMOVE, OP_MKDIR = 0x01, 0x02, 0x03, 0x08, 0x09
+OP_STATUS, OP_DATA, OP_READ_DIR, OP_REMOVE, OP_MKDIR, OP_FILE_INFO = 0x01, 0x02, 0x03, 0x08, 0x09, 0x0A
 OP_OPEN, OP_OPEN_RESULT, OP_READ, OP_WRITE, OP_CLOSE = 0x0D, 0x0E, 0x0F, 0x10, 0x14
-READ, WRITE_TRUNCATE = 1, 3
+READ, WRITE_TRUNCATE, APPEND = 1, 3, 5
 
 
 class Afc:
@@ -144,6 +148,9 @@ class Afc:
 
     def close(self):
         self.s.close()
+
+    def abort(self):
+        self.s.abort()
 
     def _op(self, op, header_payload, data=b""):
         this = 40 + len(header_payload)
@@ -181,6 +188,21 @@ class Afc:
     def remove(self, path):
         self._op(OP_REMOVE, self._path(path))
 
+    def file_size(self, path):
+        """A file's size on the device, or None when it isn't there."""
+        try:
+            body = self._op(OP_FILE_INFO, self._path(path))
+        except ServiceError:
+            return None
+        parts = body.split(b"\0")
+        for i in range(0, len(parts) - 1, 2):
+            if parts[i] == b"st_size":
+                try:
+                    return int(parts[i + 1])
+                except ValueError:
+                    return None
+        return None
+
     def _fopen(self, path, mode):
         body = self._op(OP_OPEN, struct.pack("<Q", mode) + self._path(path))
         if len(body) < 8:
@@ -190,12 +212,15 @@ class Afc:
     def _fclose(self, handle):
         self._op(OP_CLOSE, struct.pack("<Q", handle))
 
-    def write_file(self, path, f, total, progress=lambda done, total: None):
-        """Writes `total` bytes from the file object `f` to `path`, 1 MiB per
-        write, as libimobiledevice's afcclient and idevice use (each write is
-        a round trip to the device)."""
-        handle = self._fopen(path, WRITE_TRUNCATE)
-        sent = 0
+    def write_file(self, path, f, total, progress=lambda done, total: None, start=0):
+        """Writes `total` bytes from the file object `f` to `path` (from `start`
+        on when resuming), 1 MiB per write, as libimobiledevice's afcclient and
+        idevice use (each write is a round trip to the device)."""
+        handle = self._fopen(path, APPEND if start > 0 else WRITE_TRUNCATE)
+        if start > 0:
+            f.seek(start)
+        sent = start
+        progress(sent, total)
         try:
             while True:
                 chunk = f.read(1 << 20)
@@ -204,11 +229,14 @@ class Afc:
                 self._op(OP_WRITE, struct.pack("<Q", handle), chunk)
                 sent += len(chunk)
                 progress(sent, total)
-        except BaseException:
-            try:
-                self._fclose(handle)
-            except Exception:
-                pass
+        except BaseException as e:
+            # Only close over AFC when the transport is still healthy; a timed-out
+            # or broken stream would stall for another 60 s in OP_CLOSE.
+            if isinstance(e, ServiceError):
+                try:
+                    self._fclose(handle)
+                except Exception:
+                    pass
             raise
         self._fclose(handle)
 
@@ -234,42 +262,71 @@ class Afc:
 STAGING = "/PublicStaging"
 
 
+def staging_path():
+    return STAGING + "/sibootx-%s.ipa" % uuid.uuid4().hex[:12]
+
+
 def clear_staging(session):
     """Deletes the packages siboot X left in the iPhone's staging folder: the one just installed, and those of an
     install that was stopped in the middle, which took their whole size for good."""
     try:
         afc = Afc.open(session)
+        aborted = False
         try:
             for name in afc.read_dir(STAGING):
                 if name.startswith("sibootx-") and name.endswith(".ipa"):
                     afc.remove(STAGING + "/" + name)
+        except (TimeoutError, TcpError):
+            aborted = True
+            getattr(afc, "abort", afc.close)()
+            raise
         finally:
-            afc.close()
+            if not aborted:
+                afc.close()
     except Exception as e:
         log("install: staging folder not cleared: %s" % e)
 
 
-def install(session, ipa, progress):
+def install(session, ipa, progress, remote=None, clear=True):
     """Uploads the IPA at `ipa` (read from the file a piece at a time) to
-    /PublicStaging and installs it as a developer package. InstallUnconfirmed
-    when iOS's answer to the install was lost."""
-    clear_staging(session)
-    remote = STAGING + "/sibootx-%s.ipa" % uuid.uuid4().hex[:12]
+    /PublicStaging and installs it as a developer package. When `clear` is
+    False and `remote` already holds part of the file, resumes from there.
+    InstallUnconfirmed when iOS's answer to the install was lost."""
+    if clear:
+        clear_staging(session)
+    remote = remote or staging_path()
     started = time.monotonic()
     size = os.path.getsize(ipa)
     afc = Afc.open(session)
+    aborted = False
+    start = 0
     try:
         try:
             afc.mkdir(STAGING)
         except ServiceError:
             pass
+        if not clear and hasattr(afc, "file_size"):
+            there = afc.file_size(remote)
+            if there is not None and 0 < there <= size:
+                log("install: %d of %d MB on the iPhone already: going on from there" % (there // 1000000, size // 1000000))
+                start = there
         with open(ipa, "rb") as f:
-            afc.write_file(remote, f, size, lambda done, total: progress("Sending", done * 100 // max(total, 1)))
+            cb = lambda done, total: progress("Sending", done * 100 // max(total, 1))
+            if start > 0:
+                afc.write_file(remote, f, size, cb, start=start)
+            else:
+                afc.write_file(remote, f, size, cb)
+    except (TimeoutError, TcpError):
+        aborted = True
+        getattr(afc, "abort", afc.close)()
+        raise
     finally:
-        afc.close()
+        if not aborted:
+            afc.close()
     secs = max(time.monotonic() - started, 0.001)
-    log("install: sent %d MB in %.1f s (%.1f MB/s)" % (size // 1000000, secs, size / 1e6 / secs))
-    unconfirmed = False
+    sent = max(size - start, 0)
+    log("install: sent %d MB in %.1f s (%.1f MB/s)" % (sent // 1000000, secs, sent / 1e6 / secs))
+    keep_staged = False
     try:
         s = ServiceConn.open(session, INSTALL)
         try:
@@ -278,7 +335,7 @@ def install(session, ipa, progress):
                 try:
                     reply = s.recv(timeout=300)
                 except (TcpError, TimeoutError) as e:
-                    unconfirmed = True
+                    keep_staged = True
                     log("install: iOS's answer was lost: %s" % e)
                     raise InstallUnconfirmed("iOS's answer to the install was lost: check whether the app is on the "
                                              "iPhone before you try again") from e
@@ -292,8 +349,11 @@ def install(session, ipa, progress):
                 progress(status, pct if isinstance(pct, int) else 0)
         finally:
             s.close()
+    except (TimeoutError, TcpError):
+        keep_staged = True
+        raise
     finally:
-        if not unconfirmed:
+        if not keep_staged:
             clear_staging(session)
 
 

@@ -1111,17 +1111,37 @@ class Tunnel:
                 size += len(p)
             try:
                 writer.write(b"".join(batch))
-            except tls_psk.TlsError:
+            except tls_psk.TlsError as e:
+                if not self.closed:
+                    log("device: the tunnel stopped sending: %s" % e)
+                self.stack.link_down("the tunnel closed: %s" % e)
+                self._close_sockets()
                 return
+
+    def _close_sockets(self):
+        for c in (getattr(self, "sock", None), getattr(self, "control", None)):
+            if c is None:
+                continue
+            # shutdown first: on Darwin close() alone leaves tunnel-in blocked in recv.
+            s = getattr(c, "sock", c)
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except (OSError, AttributeError, ValueError):
+                pass
+            try:
+                c.close()
+            except OSError:
+                pass
 
     def close(self):
         self.closed = True
-        for c in (getattr(self, "sock", None), getattr(self, "control", None)):
-            if c is not None:
-                try:
-                    c.close()
-                except OSError:
-                    pass
+        stack = getattr(self, "stack", None)
+        if stack is not None:
+            stack.link_down("the tunnel closed")
+        outgoing = getattr(self, "outgoing", None)
+        if outgoing is not None:
+            outgoing.put(None)
+        self._close_sockets()
         # Last: iOS closes the tunnel once its heartbeat stops, which it does
         # here unless another tunnel is open under it.
         beat, self.heartbeat = self.heartbeat, None
